@@ -57,6 +57,17 @@ pub fn chromium_installed() -> bool {
         .unwrap_or(false)
 }
 
+/// Point the Playwright driver at our browser dir so both install (`scry setup`)
+/// and launch use `<cache>/browsers`. Must be called before any browser operation.
+pub fn setup_browsers_path() {
+    let dir = browsers_dir();
+    // NOTE: `set_var` is unsafe in Rust 1.100 (global env is not thread-safe).
+    // Called once at process start, before any thread is spawned, so it's safe.
+    unsafe {
+        std::env::set_var("PLAYWRIGHT_BROWSERS_PATH", dir.to_string_lossy().to_string());
+    }
+}
+
 /// Downloads for a run: `<data>/downloads/<platform>-<id>`.
 pub fn downloads_dir(platform: &str, id: &str) -> PathBuf {
     data_dir().join("downloads").join(format!("{platform}-{id}"))

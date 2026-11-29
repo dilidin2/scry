@@ -39,17 +39,6 @@ impl BrowserSession {
     ///
     /// `cookie_file` (optional Netscape file) is injected into the context.
     pub async fn new(platform: &str, cookie_file: Option<&PathBuf>) -> Result<Self> {
-        // Point the driver at our browser cache so it finds the right Chromium.
-        let browsers_dir = crate::paths::browsers_dir();
-        // NOTE: `set_var` is unsafe in Rust 1.100 (global env is not thread-safe).
-        // We set it once, before any other thread is spawned, so it's safe in practice.
-        unsafe {
-            std::env::set_var(
-                "PLAYWRIGHT_BROWSERS_PATH",
-                browsers_dir.to_string_lossy().to_string(),
-            );
-        }
-
         tracing::info!("[browser] launching headless Chromium (platform={platform})");
         let playwright = Playwright::launch().await?;
         let browser = playwright

@@ -34,7 +34,7 @@ struct CommonOpts {
     #[arg(long)]
     no_stt: bool,
     /// STT model (Phase 3, default small).
-    #[arg(long)]
+    #[arg(long, default_value = "small")]
     stt_model: String,
     /// Language code for STT (default auto-detect, Phase 3).
     #[arg(long)]
@@ -118,6 +118,9 @@ async fn main() {
         .with_max_level(tracing::Level::INFO)
         .with_writer(std::io::stderr)
         .init();
+
+    // Point the Playwright driver at our browser dir (affects setup + launch).
+    paths::setup_browsers_path();
 
     // SCRY_CLEAN=1: wipe old per-run data at startup.
     if std::env::var("SCRY_CLEAN").as_deref() == Ok("1") {

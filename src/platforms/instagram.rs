@@ -119,13 +119,10 @@ pub async fn extract_scripts(session: &BrowserSession) -> Result<Vec<String>> {
             return out;
         })()
     "#;
-    // evaluate_value returns a String (the serialized array). Parse it back.
-    let s = session
-        .evaluate_value(js)
+    session
+        .evaluate::<serde_json::Value, Vec<String>>(js, None)
         .await
-        .map_err(|e| anyhow::anyhow!("failed to extract script blocks: {e}"))?;
-    let arr: Vec<String> = serde_json::from_str(&s).map_err(|e| anyhow::anyhow!("bad script JSON: {e}"))?;
-    Ok(arr)
+        .with_context(|| "failed to extract script blocks")
 }
 
 /// Parse metadata from the XDT script blocks (or `window.__additionalData` fallback).
@@ -483,4 +480,107 @@ pub async fn extract_comments(session: &BrowserSession) -> Result<Vec<Comment>> 
         .evaluate::<serde_json::Value, Vec<Comment>>(js, None)
         .await
         .with_context(|| "failed to evaluate comment extraction JS")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_metadata_video_post_nested() {
+        // The post object is nested a few levels deep, as in real XDT payloads.
+        let json = r#"{
+            "data": {
+                "id": "123",
+                "media": {
+                    "code": "ABC123",
+                    "caption": {"text": "hello world"},
+                    "like_count": 1234,
+                    "comment_count": 56,
+                    "view_count": 7890,
+                    "user": {"username": "testuser"},
+                    "taken_at": "2024-01-01T00:00:00Z",
+                    "location": {"name": "Rome"},
+                    "link": "https://example.com",
+                    "video_versions": [{"url": "https://video.example.com/abc.mp4"}]
+                }
+            }
+        }"#;
+        let scripts = vec![json.to_string()];
+        let post = parse_metadata(&scripts, "ABC123", "https://www.instagram.com/p/ABC123/")
+            .unwrap();
+        assert_eq!(post.user, "testuser");
+        assert_eq!(post.caption, "hello world");
+        assert_eq!(post.like_count, Some(1234));
+        assert_eq!(post.comment_count, Some(56));
+        assert_eq!(post.view_count, Some(7890));
+        assert_eq!(post.location, Some("Rome".to_string()));
+        assert_eq!(post.link, Some("https://example.com".to_string()));
+        assert_eq!(post.media.len(), 1);
+        assert!(post.media[0].is_video);
+        assert_eq!(post.media[0].url, "https://video.example.com/abc.mp4");
+    }
+
+    #[test]
+    fn parse_metadata_image_post_root() {
+        let json = r#"{
+            "code": "DEF456",
+            "caption": {"text": "a photo"},
+            "like_count": 100,
+            "image_versions2": {"candidates": [{"url": "https://img.example.com/def.jpg"}]}
+        }"#;
+        let scripts = vec![json.to_string()];
+        let post = parse_metadata(&scripts, "DEF456", "https://www.instagram.com/p/DEF456/")
+            .unwrap();
+        assert_eq!(post.caption, "a photo");
+        assert_eq!(post.like_count, Some(100));
+        assert_eq!(post.media.len(), 1);
+        assert!(!post.media[0].is_video);
+        assert_eq!(post.media[0].url, "https://img.example.com/def.jpg");
+    }
+
+    #[test]
+    fn parse_metadata_carousel() {
+        let json = r#"{
+            "code": "CAR999",
+            "caption": {"text": "carousel"},
+            "carousel_media": [
+                {"video_versions": [{"url": "https://v.example.com/a.mp4"}]},
+                {"image_versions2": {"candidates": [{"url": "https://i.example.com/b.jpg"}]}}
+            ]
+        }"#;
+        let scripts = vec![json.to_string()];
+        let post = parse_metadata(&scripts, "CAR999", "https://www.instagram.com/p/CAR999/")
+            .unwrap();
+        assert_eq!(post.media.len(), 2);
+        assert!(post.media[0].is_video);
+        assert!(!post.media[1].is_video);
+        assert_eq!(post.media[1].url, "https://i.example.com/b.jpg");
+    }
+
+    #[test]
+    fn parse_metadata_no_match_errors() {
+        let json = r#"{"code": "OTHER", "caption": {"text": "no media markers"}}"#;
+        let scripts = vec![json.to_string()];
+        assert!(parse_metadata(&scripts, "ABC123", "https://www.instagram.com/p/ABC123/").is_err());
+    }
+
+    #[test]
+    fn parse_metadata_picks_most_keys() {
+        // Two objects match the shortcode; the one with more keys wins.
+        let json = r#"{
+            "small": {"code": "DUP1", "video_versions": [{"url": "https://v.example.com/small.mp4"}]},
+            "big": {
+                "code": "DUP1",
+                "video_versions": [{"url": "https://v.example.com/big.mp4"}],
+                "caption": {"text": "big"},
+                "like_count": 5,
+                "user": {"username": "u"}
+            }
+        }"#;
+        let scripts = vec![json.to_string()];
+        let post = parse_metadata(&scripts, "DUP1", "https://www.instagram.com/p/DUP1/").unwrap();
+        assert_eq!(post.media[0].url, "https://v.example.com/big.mp4");
+        assert_eq!(post.user, "u");
+    }
 }
