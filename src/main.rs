@@ -16,6 +16,8 @@ mod platform;
 mod platforms;
 mod report;
 
+use crate::browser::BrowserSession;
+use crate::comment::Comment;
 use crate::error::ExitCode;
 
 /// Global CLI options shared by the pipeline subcommands.
@@ -168,42 +170,88 @@ async fn handle_pipeline(platform: &str, url: &str, common: &CommonOpts) -> Exit
         }
     };
 
-    // Platforms not implemented yet.
     match platform {
         platform::Platform::Instagram => run_instagram(url, &id, common).await,
-        _ => {
-            eprintln!("error: {} pipeline not implemented yet (Phase 2)", platform.as_str());
-            ExitCode::PipelineError
-        }
+        platform::Platform::TikTok => run_tiktok(url, &id, common).await,
+        platform::Platform::YouTube => run_youtube(url, &id, common).await,
     }
+}
+
+/// Set up the download dir and browser session for a platform run.
+/// Returns the session, or an exit code on failure (message already printed).
+async fn new_session(platform: &str, id: &str, common: &CommonOpts) -> Result<BrowserSession, ExitCode> {
+    let cookie_file = config::resolve_cookie_file(platform, common.cookies.as_deref());
+
+    let downloads_dir = paths::downloads_dir(platform, id);
+    if let Err(e) = paths::ensure_dir(&downloads_dir) {
+        eprintln!("error: cannot create download dir {downloads_dir:?}: {e}");
+        return Err(ExitCode::PipelineError);
+    }
+
+    if !paths::chromium_installed() {
+        eprintln!("error: Chromium is not installed; run `scry setup` first");
+        return Err(ExitCode::MissingDependency);
+    }
+
+    browser::BrowserSession::new(platform, cookie_file.as_ref()).await.map_err(|e| {
+        eprintln!("error: failed to launch browser: {e}");
+        ExitCode::PipelineError
+    })
+}
+
+/// Build and save the report (`.md` + `.json`), then print output.
+fn save_report(
+    platform: &str,
+    id: &str,
+    url: &str,
+    author: &str,
+    caption: &str,
+    description: Option<String>,
+    stats: serde_json::Value,
+    media_files: Vec<String>,
+    comments: Vec<Comment>,
+    json: bool,
+) -> ExitCode {
+    let report = report::Report {
+        platform: platform.to_string(),
+        id: id.to_string(),
+        url: url.to_string(),
+        author: author.to_string(),
+        caption: caption.to_string(),
+        description,
+        stats,
+        transcript: None,
+        visual: None,
+        media_files,
+        comments,
+        consensus: None,
+        failed_steps: Vec::new(),
+        generated_at: report::now_ts(),
+    };
+
+    let out_dir = paths::output_dir();
+    let md_path = match report.save(&out_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: failed to save report: {e}");
+            return ExitCode::PipelineError;
+        }
+    };
+
+    // Output: JSON only if --json, else a short summary + path.
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        println!("Report saved to: {md_path}");
+    }
+    ExitCode::Ok
 }
 
 async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     let platform = platform::Platform::Instagram;
-
-    // Resolve cookie file.
-    let cookie_file = config::resolve_cookie_file(platform.as_str(), common.cookies.as_deref());
-
-    // Ensure download dir.
-    let downloads_dir = paths::downloads_dir(platform.as_str(), id);
-    if let Err(e) = paths::ensure_dir(&downloads_dir) {
-        eprintln!("error: cannot create download dir {downloads_dir:?}: {e}");
-        return ExitCode::PipelineError;
-    }
-
-    // Check the browser dependency is present (exit 3 if missing).
-    if !paths::chromium_installed() {
-        eprintln!("error: Chromium is not installed; run `scry setup` first");
-        return ExitCode::MissingDependency;
-    }
-
-    // Create browser session.
-    let mut session = match browser::BrowserSession::new(platform.as_str(), cookie_file.as_ref()).await {
+    let mut session = match new_session(platform.as_str(), id, common).await {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: failed to launch browser: {e}");
-            return ExitCode::PipelineError;
-        }
+        Err(e) => return e,
     };
 
     let opts = platforms::instagram::InstagramOpts {
@@ -212,53 +260,36 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         no_download: common.no_download,
     };
 
-    let result = platforms::instagram::run(&session, url, id, &opts, &downloads_dir).await;
-
-    // Close the session regardless of outcome.
+    let result = platforms::instagram::run(
+        &session,
+        url,
+        id,
+        &opts,
+        &paths::downloads_dir(platform.as_str(), id),
+    )
+    .await;
     let _ = session.close().await;
 
     match result {
-        Ok((post, downloaded, comments)) => {
-            let report = report::Report {
-                platform: platform.as_str().to_string(),
-                id: post.shortcode.clone(),
-                url: post.url.clone(),
-                author: post.user.clone(),
-                caption: post.caption.clone(),
-                stats: serde_json::json!({
-                    "likes": post.like_count,
-                    "comments": post.comment_count,
-                    "views": post.view_count,
-                    "taken_at": post.taken_at,
-                    "location": post.location,
-                    "link": post.link,
-                }),
-                transcript: None,
-                visual: None,
-                media_files: downloaded,
-                comments,
-                consensus: None,
-                failed_steps: Vec::new(),
-                generated_at: report::now_ts(),
-            };
-
-            let out_dir = paths::output_dir();
-            let md_path = match report.save(&out_dir) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("error: failed to save report: {e}");
-                    return ExitCode::PipelineError;
-                }
-            };
-
-            // Output: JSON only if --json, else a short summary + path.
-            if common.json {
-                println!("{}", report.to_json());
-            } else {
-                println!("Report saved to: {md_path}");
-            }
-            ExitCode::Ok
-        }
+        Ok((post, downloaded, comments)) => save_report(
+            platform.as_str(),
+            &post.shortcode,
+            &post.url,
+            &post.user,
+            &post.caption,
+            None,
+            serde_json::json!({
+                "likes": post.like_count,
+                "comments": post.comment_count,
+                "views": post.view_count,
+                "taken_at": post.taken_at,
+                "location": post.location,
+                "link": post.link,
+            }),
+            downloaded,
+            comments,
+            common.json,
+        ),
         Err(e) => {
             eprintln!("error: pipeline failed: {e}");
             ExitCode::PipelineError
@@ -266,14 +297,143 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     }
 }
 
-async fn handle_youtube_search(_query: &str, _common: &CommonOpts) -> ExitCode {
-    eprintln!("error: youtube search not implemented yet (Phase 2)");
-    ExitCode::PipelineError
+async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
+    let platform = platform::Platform::TikTok;
+    let mut session = match new_session(platform.as_str(), id, common).await {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+
+    let opts = platforms::tiktok::TikTokOpts {
+        max_comments: common.max_comments,
+        no_comments: common.no_comments,
+        no_download: common.no_download,
+    };
+
+    let result = platforms::tiktok::run(
+        &session,
+        url,
+        id,
+        &opts,
+        &paths::downloads_dir(platform.as_str(), id),
+    )
+    .await;
+    let _ = session.close().await;
+
+    match result {
+        Ok((video, downloaded, comments)) => save_report(
+            platform.as_str(),
+            &video.video_id,
+            &video.url,
+            &video.author,
+            &video.desc,
+            None,
+            serde_json::json!({
+                "plays": video.play_count,
+                "likes": video.digg_count,
+                "comments": video.comment_count,
+                "shares": video.share_count,
+                "collects": video.collect_count,
+                "verified": video.verified,
+                "hashtags": video.hashtags,
+                "music": video.music,
+                "created_at": video.create_time,
+            }),
+            downloaded,
+            comments,
+            common.json,
+        ),
+        Err(e) => {
+            eprintln!("error: pipeline failed: {e}");
+            ExitCode::PipelineError
+        }
+    }
 }
 
-async fn handle_auto(_url: &str, _common: &CommonOpts) -> ExitCode {
-    eprintln!("error: auto pipeline not implemented yet (Phase 2)");
-    ExitCode::PipelineError
+async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
+    let platform = platform::Platform::YouTube;
+    let mut session = match new_session(platform.as_str(), id, common).await {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+
+    let opts = platforms::youtube::YoutubeOpts {
+        max_comments: common.max_comments,
+        no_comments: common.no_comments,
+        no_download: common.no_download,
+    };
+
+    let result = platforms::youtube::run(
+        &session,
+        url,
+        id,
+        &opts,
+        &paths::downloads_dir(platform.as_str(), id),
+    )
+    .await;
+    let _ = session.close().await;
+
+    match result {
+        Ok((video, downloaded, comments)) => save_report(
+            platform.as_str(),
+            &video.video_id,
+            &video.url,
+            &video.channel,
+            &video.title,
+            Some(video.description),
+            serde_json::json!({
+                "views": video.view_count,
+                "likes": video.like_count,
+                "comments": video.comment_count,
+                "duration": video.duration,
+                "published_at": video.published_at,
+            }),
+            downloaded,
+            comments,
+            common.json,
+        ),
+        Err(e) => {
+            eprintln!("error: pipeline failed: {e}");
+            ExitCode::PipelineError
+        }
+    }
+}
+
+async fn handle_youtube_search(query: &str, common: &CommonOpts) -> ExitCode {
+    let platform = platform::Platform::YouTube;
+    let mut session = match new_session(platform.as_str(), "search", common).await {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+
+    let result = platforms::youtube::search(&session, query, 10).await;
+    let _ = session.close().await;
+
+    match result {
+        Ok(results) => {
+            for (i, r) in results.iter().enumerate() {
+                println!("{i}. {} — {}", r.title, r.channel);
+                println!("   views: {} | duration: {} | published: {}", r.view_count, r.duration, r.published);
+                println!("   url: {}", r.url);
+            }
+            ExitCode::Ok
+        }
+        Err(e) => {
+            eprintln!("error: youtube search failed: {e}");
+            ExitCode::PipelineError
+        }
+    }
+}
+
+async fn handle_auto(url: &str, common: &CommonOpts) -> ExitCode {
+    let platform = match platform::detect(url) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::UsageError;
+        }
+    };
+    handle_pipeline(platform.as_str(), url, common).await
 }
 
 async fn handle_setup(vision: bool, all: bool) -> ExitCode {

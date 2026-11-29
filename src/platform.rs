@@ -35,6 +35,21 @@ impl FromStr for Platform {
     }
 }
 
+/// Detect the platform from a URL's host.
+pub fn detect(url: &str) -> Result<Platform, String> {
+    let url = match Url::parse(url) {
+        Ok(u) => u,
+        Err(e) => return Err(format!("invalid URL {url:?}: {e}")),
+    };
+    let host = url.domain().unwrap_or("");
+    match host {
+        "tiktok.com" | "vm.tiktok.com" => Ok(Platform::TikTok),
+        "instagram.com" => Ok(Platform::Instagram),
+        "youtube.com" | "m.youtube.com" | "music.youtube.com" => Ok(Platform::YouTube),
+        other => Err(format!("unrecognized platform from URL: {other:?}")),
+    }
+}
+
 /// Extract the content ID for a platform from the URL.
 pub fn extract_id(platform: Platform, url: &str) -> Result<String, String> {
     let url = Url::parse(url)

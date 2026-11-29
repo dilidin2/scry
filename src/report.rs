@@ -19,6 +19,8 @@ pub struct Report {
     pub url: String,
     pub author: String,
     pub caption: String,
+    /// Description (e.g. YouTube description); None for platforms without one.
+    pub description: Option<String>,
     /// Platform-specific stats (likes, comments, views, ...).
     pub stats: serde_json::Value,
     /// Transcript from STT (Phase 3).
@@ -57,6 +59,12 @@ impl Report {
         md.push_str("## Caption\n\n");
         md.push_str(&self.caption);
         md.push_str("\n\n");
+
+        if let Some(d) = &self.description {
+            md.push_str("## Description\n\n");
+            md.push_str(d);
+            md.push_str("\n\n");
+        }
 
         if let Some(t) = &self.transcript {
             md.push_str("## Transcript\n\n");

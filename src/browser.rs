@@ -121,6 +121,23 @@ impl BrowserSession {
         self.page.locator(selector)
     }
 
+    /// Wait until a CSS selector is present in the DOM.
+    pub async fn wait_for_selector(&self, selector: &str) -> Result<()> {
+        self.page.locator(selector).wait_for(None).await
+            .map_err(|e| anyhow::anyhow!("timeout waiting for selector {selector}: {e}"))
+    }
+
+    /// Wait until at least one element matching a CSS selector is in the DOM
+    /// (selectors matching many elements are fine).
+    pub async fn wait_for_any(&self, selector: &str) -> Result<()> {
+        self.page
+            .locator(selector)
+            .first()
+            .wait_for(None)
+            .await
+            .map_err(|e| anyhow::anyhow!("timeout waiting for selector {selector}: {e}"))
+    }
+
     /// The API request context (shares the session's cookies/TLS) for media downloads.
     pub fn request_ctx(&self) -> &APIRequestContext {
         &self.request_ctx
