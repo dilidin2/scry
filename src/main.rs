@@ -4,6 +4,7 @@
 //! Logs go to stderr; stdout stays clean for `--json`.
 
 use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 mod browser;
@@ -50,6 +51,12 @@ struct CommonOpts {
     /// Cookies file (Netscape format).
     #[arg(long)]
     cookies: Option<String>,
+    /// Launch the browser in a visible (non-headless) window.
+    #[arg(long)]
+    headful: bool,
+    /// Export the session cookies to a Netscape file after the run.
+    #[arg(long)]
+    export_cookies: Option<String>,
     /// Print only JSON to stdout; logs to stderr.
     #[arg(long)]
     json: bool,
@@ -193,7 +200,14 @@ async fn new_session(platform: &str, id: &str, common: &CommonOpts) -> Result<Br
         return Err(ExitCode::MissingDependency);
     }
 
-    browser::BrowserSession::new(platform, cookie_file.as_ref()).await.map_err(|e| {
+    browser::BrowserSession::new(
+        platform,
+        cookie_file.as_ref(),
+        common.headful,
+        common.export_cookies.clone().map(PathBuf::from),
+    )
+    .await
+    .map_err(|e| {
         eprintln!("error: failed to launch browser: {e}");
         ExitCode::PipelineError
     })

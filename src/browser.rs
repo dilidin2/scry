@@ -4,7 +4,7 @@
 //! The Playwright driver is a child process that reads `PLAYWRIGHT_BROWSERS_PATH`
 //! to locate the installed Chromium, so we point it at `<cache>/browsers`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use playwright_rs::api::LaunchOptions;
@@ -32,18 +32,27 @@ pub struct BrowserSession {
     context: BrowserContext,
     page: Page,
     request_ctx: APIRequestContext,
+    headful: bool,
+    export_cookies: Option<PathBuf>,
 }
 
 impl BrowserSession {
     /// Launch the browser and create the run's single context + page + request context.
     ///
     /// `cookie_file` (optional Netscape file) is injected into the context.
-    pub async fn new(platform: &str, cookie_file: Option<&PathBuf>) -> Result<Self> {
-        tracing::info!("[browser] launching headless Chromium (platform={platform})");
+    /// `headful` opens a visible window instead of headless. `export_cookies`, when
+    /// set, the session's cookies are written to that Netscape file on close.
+    pub async fn new(
+        platform: &str,
+        cookie_file: Option<&PathBuf>,
+        headful: bool,
+        export_cookies: Option<PathBuf>,
+    ) -> Result<Self> {
+        tracing::info!("[browser] launching Chromium headful={headful} (platform={platform})");
         let playwright = Playwright::launch().await?;
         let browser = playwright
             .chromium()
-            .launch_with_options(LaunchOptions::new().headless(true).timeout(120_000.0))
+            .launch_with_options(LaunchOptions::new().headless(!headful).timeout(120_000.0))
             .await
             .with_context(|| "failed to launch Chromium (is it installed? run `scry setup`)")?;
 
@@ -73,16 +82,60 @@ impl BrowserSession {
             context,
             page,
             request_ctx,
+            headful,
+            export_cookies,
         })
     }
 
     /// Navigate to `url` and wait the given seconds for the page to settle.
+    ///
+    /// In headful mode, pause for a keystroke so the user can solve any interactive
+    /// challenge (e.g. "check your browser") before the pipeline continues.
     pub async fn goto(&self, url: &str, settle_secs: u64) -> Result<()> {
         tracing::info!("[browser] goto {url}");
         self.page.goto(url, None).await?;
         if settle_secs > 0 {
             tokio::time::sleep(tokio::time::Duration::from_secs(settle_secs)).await;
         }
+        if self.headful {
+            self.pause_interactive().await;
+        }
+        Ok(())
+    }
+
+    /// Block until the user presses Enter on stdin (runs on a worker thread so the
+    /// runtime stays responsive).
+    async fn pause_interactive(&self) {
+        eprintln!("[browser] headful: solve the challenge in the browser, then press Enter to continue");
+        let _ = tokio::task::spawn_blocking(|| {
+            use std::io;
+            let mut buf = String::new();
+            let stdin = io::stdin();
+            let _ = stdin.read_line(&mut buf);
+        })
+        .await;
+    }
+
+    /// Write the context's cookies to a Netscape file at `path`.
+    pub async fn export_cookies(&self, path: &Path) -> Result<()> {
+        let cookies = self.context.cookies(None).await?;
+        let mut out = String::new();
+        for c in &cookies {
+            let domain_flag = if c.domain.starts_with('.') { "FALSE" } else { "TRUE" };
+            let secure = if c.secure { "TRUE" } else { "FALSE" };
+            let mut line = format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                c.domain, domain_flag, c.path, secure, c.expires, c.name, c.value
+            );
+            if c.http_only {
+                line.push_str("\tTRUE");
+            }
+            line.push('\n');
+            out.push_str(&line);
+        }
+        std::fs::write(path, out)
+            .with_context(|| format!("failed to write cookies to {path:?}"))?;
+        tracing::info!("[browser] exported {} cookies to {path:?}", cookies.len());
         Ok(())
     }
 
@@ -144,7 +197,13 @@ impl BrowserSession {
     }
 
     /// Close the context, browser and shut down the driver.
+    ///
+    /// If `export_cookies` was set, the session's cookies are written to that file
+    /// before the context is closed (so they reflect any challenge solved in headful mode).
     pub async fn close(&mut self) -> Result<()> {
+        if let Some(path) = &self.export_cookies {
+            self.export_cookies(path).await.ok();
+        }
         self.context.close().await.ok();
         self.browser.close().await.ok();
         self.playwright.shutdown().await.ok();
