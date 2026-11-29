@@ -122,17 +122,20 @@ pub fn parse_metadata(value: &Option<Value>, video_id: &str, url: &str) -> Resul
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("no rehydration JSON found on page"))?;
 
-    let item = value
+    // The video-detail object moved from nested `webapp` -> `video-detail` to a
+    // flat dotted key `"webapp.video-detail"`; support both.
+    let video_detail = value
         .get("__DEFAULT_SCOPE__")
-        .and_then(|d| d.get("webapp"))
-        .and_then(|w| w.get("video-detail"))
+        .and_then(|d| {
+            d.get("webapp.video-detail")
+                .or_else(|| d.get("webapp").and_then(|w| w.get("video-detail")))
+        });
+
+    let item = video_detail
         .and_then(|vd| vd.get("itemInfo"))
         .and_then(|ii| ii.get("itemStruct"))
         .or_else(|| {
-            value
-                .get("__DEFAULT_SCOPE__")
-                .and_then(|d| d.get("webapp"))
-                .and_then(|w| w.get("video-detail"))
+            video_detail
                 .and_then(|vd| vd.get("itemInfo"))
                 .and_then(|ii| ii.get("item"))
         })
@@ -230,8 +233,20 @@ fn extract_media_url(item: &Value) -> String {
 
 /// Scrape TikTok comments by scrolling the comment section and extracting from the DOM.
 ///
-/// NOTE: comment DOM selectors need validation against the live page (spec Phase 1/2 note).
+/// The comment section is behind the "Comments" tab and its items are
+/// `DivCommentItemWrapper`. Comment content is lazy-loaded; items that have not
+/// loaded yet (skeleton placeholders) are skipped so the report never contains
+/// garbage.
 pub async fn scrape_comments(session: &BrowserSession, max_comments: usize) -> Result<Vec<Comment>> {
+    // Click the "Comments" tab so the comment section is shown.
+    let click = r#"(() => {
+        const btns = Array.from(document.querySelectorAll('button'));
+        const target = btns.find(b => (b.textContent||'').trim() === 'Comments' && (b.className||'').includes('tux-button__element'));
+        if (target) target.click();
+        return true;
+    })()"#;
+    session.evaluate_value(click).await.ok();
+
     // Scroll the page to load comments.
     for _ in 0..6 {
         let js = r#"window.scrollBy(0, 1200);"#;
@@ -242,33 +257,32 @@ pub async fn scrape_comments(session: &BrowserSession, max_comments: usize) -> R
     let js = r#"
         (() => {
             const out = [];
-            // TikTok comment items are typically in comment-container elements.
-            const items = document.querySelectorAll('.comment-item, [data-lark-id]');
-            // Fallback: any element containing a username link and text.
-            const permalinks = document.querySelectorAll('a[href*="/@"]');
-            for (const a of permalinks) {
-                const row = a.closest('div') || a.parentElement;
-                if (!row) continue;
-                const username = (a.getAttribute('href') || '').replace(/^\/|\/$/g, '');
-                const text = row.textContent || '';
-                // like count: span with a number
+            const items = document.querySelectorAll('[class*="DivCommentItemWrapper"]');
+            for (const item of items) {
+                const content = item.querySelector('[class*="DivCommentContentWrapper"]');
+                if (!content) continue;
+                const split = content.querySelector('[class*="DivCommentSubContentSplitWrapper"]');
+                // username + text are the direct children of content other than the split wrapper
+                const kids = Array.from(content.children)
+                    .filter(k => !/[Cc]ommentSubContentSplitWrapper/.test(k.className || ''));
+                const username = (kids[0] && kids[0].textContent || '').trim();
+                const text = (kids[1] && kids[1].textContent || '').trim();
+                if (!text) continue; // skip skeleton / unloaded comments
+                // like count from the first element of the sub-content split
                 let likes = null;
-                for (const span of row.querySelectorAll('span')) {
-                    const t = (span.textContent || '').trim();
-                    const m = /^(\d+)[KM]?\s*$/.exec(t);
-                    if (m) { likes = parseNum(m[1]); break; }
+                if (split && split.children[0]) {
+                    const t = (split.children[0].textContent || '').trim();
+                    const m = /^([\d,]+)\s*([kKmM]?)\b/.exec(t);
+                    if (m) {
+                        let n = parseInt(m[1].replace(/,/g, ''), 10);
+                        if (m[2] === 'k' || m[2] === 'K') n *= 1000;
+                        else if (m[2] === 'm' || m[2] === 'M') n *= 1000000;
+                        likes = n;
+                    }
                 }
-                out.push({ permalink: a.getAttribute('href') || '', username, text, likes, is_reply: false, images: [], time: null });
+                out.push({ permalink: '', username, text, likes, is_reply: false, images: [], time: null });
             }
             return out;
-            function parseNum(s) {
-                let suffix = '';
-                if (/[km]/i.test(s.slice(-1))) { suffix = s.slice(-1).toLowerCase(); s = s.slice(0, -1); }
-                let val = parseFloat(s);
-                if (suffix === 'k') val = val * 1000;
-                else if (suffix === 'm') val = val * 1000000;
-                return val;
-            }
         })()
     "#;
     let mut comments = session
