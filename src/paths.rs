@@ -57,6 +57,15 @@ pub fn chromium_installed() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `yt-dlp` is available on PATH (required for the YouTube download step).
+pub fn yt_dlp_installed() -> bool {
+    std::process::Command::new("yt-dlp")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// Point the Playwright driver at our browser dir so both install (`scry setup`)
 /// and launch use `<cache>/browsers`. Must be called before any browser operation.
 pub fn setup_browsers_path() {

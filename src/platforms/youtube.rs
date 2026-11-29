@@ -2,22 +2,22 @@
 //!
 //! Spec:
 //! - Video: open `/watch?v=<id>`; wait for `h1.ytd-watch-metadata`.
-//! - Metadata: prefer `ytInitialData` (`videoDetails`, `ownerText.content`,
-//!   description). Fallback DOM selectors.
-//! - Download: `ytInitialData.playerResponse.formats` — largest progressive mp4
-//!   (video+audio); download via browser request context.
+//! - Metadata: extract the needed fields from `ytInitialData`/`ytInitialPlayerResponse`
+//!   in-page (too large to round-trip through the protocol); DOM fallback for fields.
+//! - Download: the player downloads via a signed POST (opaque body) that can't be
+//!   reconstructed, so the media download is delegated to `yt-dlp` (external
+//!   dependency; see SPEC §YouTube). Cookies (Netscape) are passed when available.
 //! - Comments: scroll page via JS until `ytd-comment-thread-renderer`; extract per
 //!   thread (author, text, likes, replies).
-//! - Search: parse `ytInitialData.content.items[]` → `videoRenderer`.
+//! - Search: parse `ytInitialData` search results with JS-side field extraction.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::browser::BrowserSession;
 use crate::comment::Comment;
-use crate::download::download_media;
 
 /// Parsed YouTube video metadata.
 #[derive(Debug, Clone)]
@@ -32,7 +32,6 @@ pub struct YouTubeVideo {
     pub comment_count: Option<u64>,
     pub duration: String,
     pub description: String,
-    pub media_url: String,
 }
 
 /// A single YouTube search result.
@@ -61,6 +60,7 @@ pub async fn run(
     video_id: &str,
     opts: &YoutubeOpts,
     downloads_dir: &Path,
+    cookie_file: Option<&Path>,
 ) -> Result<(YouTubeVideo, Vec<String>, Vec<Comment>)> {
     // 1. Goto the video page; wait for the title.
     session.goto(url, 5).await?;
@@ -68,34 +68,39 @@ pub async fn run(
         .with_context(|| "YouTube page did not load (h1.ytd-watch-metadata not found)")?;
 
     // 2. Metadata.
-    let value = extract_yt_initial_data(session).await?;
-    let player = extract_player_response(session).await?;
-    let video = parse_metadata(session, &value, video_id, url, &player)
+    let data = extract_video_data(session).await?;
+    let video = parse_metadata(session, &data, video_id, url)
         .await
         .with_context(|| "failed to extract YouTube metadata (format change?)")?;
     tracing::info!("[youtube] metadata: title={} channel={}", video.title, video.channel);
 
-    // 3. Media download.
-    let downloaded = if opts.no_download || video.media_url.is_empty() {
+    // 3. Media: download via yt-dlp (non-fatal — metadata and comments are still reported).
+    let downloaded = if opts.no_download {
         Vec::new()
     } else {
-        let mut downloaded = Vec::new();
-        let out = downloads_dir.join(format!("{}.mp4", video_id));
-        if let Ok(size) = download_media(
-            session.request_ctx(),
-            &video.media_url,
-            "https://www.youtube.com/",
-            &out,
-            100 * 1024, // sanity check >100KB
-            2,
-        )
+        let url = url.to_string();
+        let out_dir = downloads_dir.to_path_buf();
+        let video_id = video_id.to_string();
+        let cookie_file = cookie_file.map(PathBuf::from);
+        match tokio::task::spawn_blocking(move || {
+            download_video(&url, &out_dir, &video_id, cookie_file.as_deref())
+        })
         .await
+        .with_context(|| "failed to run yt-dlp download")?
         {
-            downloaded.push(format!("{out:?} ({} bytes)", size));
-        } else {
-            tracing::warn!("[youtube] failed to download video: {}", video.media_url);
+            Ok(Some((path, size))) => {
+                tracing::info!("[youtube] downloaded {} bytes to {path:?}", size);
+                vec![format!("{path:?} ({} bytes)", size)]
+            }
+            Ok(None) => {
+                tracing::warn!("[youtube] yt-dlp produced no file; no media downloaded");
+                Vec::new()
+            }
+            Err(e) => {
+                tracing::warn!("[youtube] video download failed: {e}");
+                Vec::new()
+            }
         }
-        downloaded
     };
 
     // 4. Comments.
@@ -109,139 +114,221 @@ pub async fn run(
     Ok((video, downloaded, comments))
 }
 
-/// JS helper: extract the balanced JSON object starting at the first `{` in
-/// the text (script tags may carry extra JS after the JSON literal).
-fn extract_object_js() -> &'static str {
-    r#"
-        function extractObject(text) {
-            const start = text.indexOf('{');
-            if (start === -1) return null;
-            let depth = 0;
-            let inStr = null;
-            let esc = false;
-            for (let i = start; i < text.length; i++) {
-                const c = text[i];
-                if (esc) { esc = false; continue; }
-                if (inStr) {
-                    if (c === '\\') esc = true;
-                    else if (c === inStr) inStr = null;
-                } else if (c === '"' || c === "'" || c === '`') {
-                    inStr = c;
-                } else if (c === '{') depth++;
-                else if (c === '}') {
-                    depth--;
-                    if (depth === 0) return text.slice(start, i + 1);
+/// Download the video via `yt-dlp` (subprocess) into `downloads_dir`.
+///
+/// The player downloads the video via a signed POST with an opaque body that we
+/// can't reconstruct, and in-browser capture was fragile, so the media download
+/// is delegated to yt-dlp (external dependency; see SPEC §YouTube). Cookies
+/// (Netscape) are passed when available.
+///
+/// yt-dlp is given a literal output path without an extension; it appends the
+/// format's real extension, so the actual file is discovered in `downloads_dir`
+/// afterwards (the dir is per-video, so only this video's files are present).
+///
+/// Returns the downloaded path + size, or `Ok(None)` if no file was produced.
+fn download_video(
+    url: &str,
+    downloads_dir: &Path,
+    video_id: &str,
+    cookie_file: Option<&Path>,
+) -> Result<Option<(PathBuf, u64)>> {
+    // Remove any stale output for this video so we always download fresh.
+    if let Ok(entries) = std::fs::read_dir(downloads_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(&format!("{video_id}.")) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    // Literal output path, no extension: yt-dlp appends the format's extension.
+    let out_base = downloads_dir.join(video_id);
+    let mut cmd = std::process::Command::new("yt-dlp");
+    cmd.arg("--output")
+        .arg(&out_base)
+        .arg("--format")
+        .arg("bestvideo+bestaudio/best")
+        .arg("-q")
+        .arg("--no-progress");
+    if let Some(cookie_file) = cookie_file {
+        cmd.arg("--cookies").arg(cookie_file);
+    }
+    cmd.arg(url);
+
+    let output = cmd
+        .output()
+        .with_context(|| "failed to run yt-dlp (is it installed?)")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow::anyhow!("yt-dlp failed: {stderr}"));
+    }
+
+    // Discover the actual file: `<video_id>.<ext>` in the per-video dir.
+    let mut found: Option<(PathBuf, u64)> = None;
+    if let Ok(entries) = std::fs::read_dir(downloads_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&format!("{video_id}.")) {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > 0 {
+                    found = Some((path, meta.len()));
                 }
             }
-            return null;
         }
-    "#
+    }
+    Ok(found)
 }
 
-/// Extract and parse the `ytInitialData` JSON from the page.
-pub async fn extract_yt_initial_data(session: &BrowserSession) -> Result<Option<Value>> {
-    let js = format!(
-        "(() => {{\n        {}\n        for (const el of document.querySelectorAll('script')) {{\n            const text = el.textContent || '';\n            if (!/^\\s*(?:var\\s+|window\\.)?ytInitialData\\s*=/.test(text)) continue;\n            const json = extractObject(text);\n            if (!json) continue;\n            try {{\n                return JSON.parse(json);\n            }} catch (e) {{}}\n        }}\n        return null;\n    }})()",
-        extract_object_js()
-    );
-    session
-        .evaluate::<serde_json::Value, Option<Value>>(&js, None)
-        .await
-        .with_context(|| "failed to extract ytInitialData")
-}
-
-/// Extract the `ytInitialPlayerResponse` JSON (player formats, for download)
-/// from the page. Older pages carry the player response inside `ytInitialData`.
-pub async fn extract_player_response(session: &BrowserSession) -> Result<Option<Value>> {
-    let js = format!(
-        "(() => {{\n        {}\n        for (const el of document.querySelectorAll('script')) {{\n            const text = el.textContent || '';\n            if (!/^\\s*(?:var\\s+|window\\.)?ytInitialPlayerResponse\\s*=/.test(text)) continue;\n            const json = extractObject(text);\n            if (!json) continue;\n            try {{\n                return JSON.parse(json);\n            }} catch (e) {{}}\n        }}\n        return null;\n    }})()",
-        extract_object_js()
-    );
-    session
-        .evaluate::<serde_json::Value, Option<Value>>(&js, None)
-        .await
-        .with_context(|| "failed to extract player response")
-}
-
-/// Parse metadata from the page's JSON payloads (with DOM fallback for fields).
+/// JS (as a string): extract compact video metadata + media URL from the page.
 ///
-/// Newer pages carry the video details in `ytInitialPlayerResponse.videoDetails`;
-/// older pages in `ytInitialData.videoDetails`.
+/// The full `ytInitialData`/`ytInitialPlayerResponse` JSON is too large to
+/// round-trip through the Playwright protocol (recursion limit), especially
+/// when authenticated, so only the needed fields are extracted in-page.
+const VIDEO_DATA_JS: &str = r#"(() => {
+    function extractObject(text) {
+        const start = text.indexOf('{');
+        if (start === -1) return null;
+        let depth = 0;
+        let inStr = null;
+        let esc = false;
+        for (let i = start; i < text.length; i++) {
+            const c = text[i];
+            if (esc) { esc = false; continue; }
+            if (inStr) {
+                if (c === '\\') esc = true;
+                else if (c === inStr) inStr = null;
+            } else if (c === '"' || c === "'" || c === '`') {
+                inStr = c;
+            } else if (c === '{') depth++;
+            else if (c === '}') {
+                depth--;
+                if (depth === 0) return text.slice(start, i + 1);
+            }
+        }
+        return null;
+    }
+    // Text of a YouTube text element: string, `simpleText` or joined `runs[].text`.
+    function textOf(obj) {
+        if (!obj) return '';
+        if (typeof obj === 'string') return obj;
+        if (obj.simpleText) return obj.simpleText;
+        if (obj.runs && obj.runs.length) return obj.runs.map(r => r.text || '').join('');
+        return '';
+    }
+    // Pick the largest JSON object among matching script tags (the main
+    // ytInitialData / ytInitialPlayerResponse script is by far the biggest).
+    let initial = null, initialLen = -1;
+    let player = null, playerLen = -1;
+    for (const el of document.querySelectorAll('script')) {
+        const text = el.textContent || '';
+        if (!/^\s*(?:var\s+|window\.)?ytInitialData\s*=/.test(text)) continue;
+        const json = extractObject(text);
+        if (!json) continue;
+        try {
+            const d = JSON.parse(json);
+            if (json.length > initialLen) { initial = d; initialLen = json.length; }
+        } catch (e) {}
+    }
+    for (const el of document.querySelectorAll('script')) {
+        const text = el.textContent || '';
+        if (!/^\s*(?:var\s+|window\.)?ytInitialPlayerResponse\s*=/.test(text)) continue;
+        const json = extractObject(text);
+        if (!json) continue;
+        try {
+            const d = JSON.parse(json);
+            if (json.length > playerLen) { player = d; playerLen = json.length; }
+        } catch (e) {}
+    }
+    if (!initial && !player) return null;
+    // videoDetails: newer pages in ytInitialPlayerResponse, older in ytInitialData.
+    const vd = (player && player.videoDetails) || (initial && initial.videoDetails) || null;
+    // microformat: newer pages in ytInitialPlayerResponse.microformat.playerMicroformatRenderer,
+    // older pages in ytInitialData.microformat.microformatDataRenderer.videoDetails.
+    const mf = (player && player.microformat && player.microformat.playerMicroformatRenderer)
+        || (initial && initial.microformat && initial.microformat.microformatDataRenderer && initial.microformat.microformatDataRenderer.videoDetails)
+        || null;
+    return {
+        title: textOf(vd && vd.title) || textOf(mf && mf.title),
+        channel: textOf(vd && vd.ownerChannelName) || textOf(vd && vd.author) || textOf(mf && mf.ownerChannelName),
+        description: textOf(vd && vd.shortDescription) || textOf(mf && mf.description),
+        viewCount: textOf(vd && vd.viewCount) || textOf(mf && mf.viewCount),
+        likeCount: textOf(vd && vd.likeCount) || textOf(mf && mf.likeCount),
+        commentCount: textOf(vd && vd.commentCount) || textOf(mf && mf.commentCount),
+        publishDate: (mf && (mf.publishDate || mf.uploadDate)) || (vd && vd.publishedAt) || '',
+        lengthSeconds: (vd && vd.lengthSeconds) || '',
+        duration: (vd && vd.duration) || '',
+    };
+})()"#;
+
+/// Extract compact video metadata + media URL from the page (see `VIDEO_DATA_JS`).
+pub async fn extract_video_data(session: &BrowserSession) -> Result<Option<Value>> {
+    session
+        .evaluate::<serde_json::Value, Option<Value>>(VIDEO_DATA_JS, None)
+        .await
+        .with_context(|| "failed to extract YouTube video data")
+}
+
+/// Parse metadata from the compact page data (with DOM fallback for fields).
+///
+/// `data` is the compact object produced by `extract_video_data`; the full JSON
+/// payloads are never round-tripped through the protocol (see `VIDEO_DATA_JS`).
 pub async fn parse_metadata(
     session: &BrowserSession,
-    value: &Option<Value>,
+    data: &Option<Value>,
     video_id: &str,
     url: &str,
-    player: &Option<Value>,
 ) -> Result<YouTubeVideo> {
-    // `videoDetails`: newer pages carry it in `ytInitialPlayerResponse`,
-    // older pages in `ytInitialData`.
-    let video_details = player
-        .as_ref()
-        .and_then(|p| p.get("videoDetails"))
-        .or_else(|| value.as_ref().and_then(|v| v.get("videoDetails")));
+    let get = |key: &str| -> String {
+        data.as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
 
-    // The microformat renderer holds the fuller stats (likes, publish date, description):
-    // newer pages use `ytInitialPlayerResponse.microformat.playerMicroformatRenderer`,
-    // older pages `ytInitialData.microformat.microformatDataRenderer.videoDetails`.
-    let microformat = player
-        .as_ref()
-        .and_then(|p| p.get("microformat"))
-        .and_then(|m| m.get("playerMicroformatRenderer"))
-        .or_else(|| {
-            value.as_ref()
-                .and_then(|v| v.get("microformat"))
-                .and_then(|m| m.get("microformatDataRenderer"))
-                .and_then(|m| m.get("videoDetails"))
-        });
-
-    let title = match field(video_details, microformat, "title") {
-        Some(s) => s.to_string(),
-        None => session
+    let title = if get("title").is_empty() {
+        session
             .evaluate_value(r#"document.querySelector('h1.ytd-watch-metadata')?.textContent || ''"#)
             .await
-            .unwrap_or_default(),
+            .unwrap_or_default()
+    } else {
+        get("title")
     };
 
-    let channel = match field(video_details, microformat, "ownerChannelName")
-        .or_else(|| field(video_details, microformat, "author"))
-    {
-        Some(s) => s.to_string(),
-        None => session
+    let channel = if get("channel").is_empty() {
+        session
             .evaluate_value(r#"document.querySelector('#owner #channel-name a')?.textContent || ''"#)
             .await
-            .unwrap_or_default(),
+            .unwrap_or_default()
+    } else {
+        get("channel")
     };
 
-    let description = match field(video_details, microformat, "shortDescription")
-        .or_else(|| field(video_details, microformat, "description"))
-    {
-        Some(s) => s.to_string(),
-        None => session
+    let description = if get("description").is_empty() {
+        session
             .evaluate_value(r#"document.querySelector('#description-inline-expander')?.textContent || ''"#)
             .await
-            .unwrap_or_default(),
+            .unwrap_or_default()
+    } else {
+        get("description")
     };
 
-    let view_count = field(video_details, microformat, "viewCount").and_then(parse_count_str);
-    let like_count = field(video_details, microformat, "likeCount").and_then(parse_count_str);
-    let comment_count = field(video_details, microformat, "commentCount").and_then(parse_count_str);
-    let published_at = field(microformat, video_details, "publishDate")
-        .or_else(|| field(microformat, video_details, "uploadDate"))
-        .or_else(|| field(video_details, microformat, "publishedAt"))
-        .unwrap_or("")
-        .to_string();
-    let duration = match field(video_details, microformat, "lengthSeconds") {
-        Some(s) => format_seconds(s),
-        None => field(video_details, microformat, "duration").unwrap_or("").to_string(),
-    };
-
-    // Media URL: largest progressive format (has both video + audio).
-    // Newer pages keep the player response in a separate script (`ytInitialPlayerResponse`);
-    // older ones embed it as `ytInitialData.playerResponse`.
-    let media_url = match player.as_ref().or_else(|| value.as_ref().and_then(|v| v.get("playerResponse"))) {
-        Some(pr) => extract_media_url(pr),
-        None => String::new(),
+    let view_count = parse_count_str(&get("viewCount"));
+    let like_count = parse_count_str(&get("likeCount"));
+    let comment_count = parse_count_str(&get("commentCount"));
+    let published_at = get("publishDate");
+    let duration = if get("lengthSeconds").is_empty() {
+        get("duration")
+    } else {
+        format_seconds(&get("lengthSeconds"))
     };
 
     Ok(YouTubeVideo {
@@ -255,24 +342,7 @@ pub async fn parse_metadata(
         comment_count,
         duration,
         description,
-        media_url,
     })
-}
-
-/// Look up a string field in the given JSON payloads. The field may be a plain
-/// string or an object with a `simpleText` member.
-fn field<'a>(vd: Option<&'a Value>, mf: Option<&'a Value>, key: &str) -> Option<&'a str> {
-    for source in [vd, mf] {
-        if let Some(v) = source {
-            if let Some(s) = v.get(key).and_then(|v| v.as_str()) {
-                return Some(s);
-            }
-            if let Some(s) = v.get(key).and_then(|v| v.get("simpleText")).and_then(|v| v.as_str()) {
-                return Some(s);
-            }
-        }
-    }
-    None
 }
 
 /// Format a duration expressed in seconds (e.g. `"213"`) as `"H:MM:SS"`.
@@ -291,63 +361,9 @@ fn format_seconds(s: &str) -> String {
     }
 }
 
-/// Parse a count field that may be a number or a string (e.g. `"1,842,208,369"`).
-fn parse_count(v: &Value) -> Option<u64> {
-    if let Some(n) = v.as_u64() {
-        return Some(n);
-    }
-    if let Some(s) = v.as_str() {
-        return parse_count_str(s);
-    }
-    None
-}
-
 /// Parse a count expressed as a string (e.g. `"1,842,208,369"`).
 fn parse_count_str(s: &str) -> Option<u64> {
     s.replace(',', "").parse::<u64>().ok()
-}
-
-/// Pick the largest progressive format (has video + audio) from the player response.
-/// Newer pages keep the formats in `streamingData.formats`; older ones in `formats`.
-fn extract_media_url(value: &Value) -> String {
-    let formats = value
-        .get("streamingData")
-        .and_then(|s| s.get("formats"))
-        .and_then(|f| f.as_array())
-        .or_else(|| value.get("formats").and_then(|f| f.as_array()));
-    let mut candidates: Vec<(u64, String)> = Vec::new();
-    if let Some(formats) = formats {
-        for entry in formats {
-            let has_video = entry.get("width").is_some()
-                || entry.get("height").is_some()
-                || entry.get("videoCodec").is_some()
-                || entry.get("videoBitrate").is_some();
-            let has_audio = entry.get("audioSampleRate").is_some()
-                || entry.get("audioChannels").is_some()
-                || entry.get("audioCodec").is_some()
-                || entry.get("audioBitrate").is_some();
-            if !has_video || !has_audio {
-                continue;
-            }
-            let url = entry.get("url").and_then(|u| u.as_str()).unwrap_or("");
-            if url.is_empty() {
-                continue;
-            }
-            // Prefer `size` (bytes); fall back to bitrate for ranking.
-            let size = entry
-                .get("size")
-                .and_then(parse_count)
-                .or_else(|| entry.get("bitrate").and_then(parse_count))
-                .or_else(|| entry.get("videoBitrate").and_then(parse_count))
-                .unwrap_or(0);
-            candidates.push((size, url.to_string()));
-        }
-    }
-    if candidates.is_empty() {
-        return String::new();
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.first().map(|(_, u)| u.clone()).unwrap_or_default()
 }
 
 /// Scrape YouTube comments by scrolling the page and extracting per thread.

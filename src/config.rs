@@ -38,35 +38,25 @@ pub fn parse_netscape_cookies(path: &std::path::Path) -> std::io::Result<Vec<Coo
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        // Netscape format: domain, domain-flag, path, secure, expires, name, value, [httpOnly]
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 5 {
+        if fields.len() < 7 {
             continue;
         }
         let domain = fields[0].trim();
-        let _path = fields[1].trim();
-        let name = fields[2].trim();
-        let value = fields[3].trim();
+        let path = fields[2].trim();
+        let secure = fields[3].trim() == "TRUE";
         let expires: f64 = fields[4].trim().parse().unwrap_or(-1.0);
-        let http_only = fields
-            .get(5)
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
-        let secure = fields.get(6).map(|s| s.trim() == "1").unwrap_or(false);
-        let same_site = fields
-            .get(7)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && *s != "0")
-            .map(|s| s.to_string());
+        let name = fields[5].trim();
+        let value = fields[6].trim();
+        let http_only = fields.get(7).map(|s| s.trim() == "TRUE").unwrap_or(false);
 
-        let mut cookie = Cookie::new(name.to_string(), value.to_string())
+        let cookie = Cookie::new(name.to_string(), value.to_string())
             .domain(domain.to_string())
-            .path(_path.to_string())
+            .path(path.to_string())
             .expires(expires)
             .http_only(http_only)
             .secure(secure);
-        if let Some(same_site) = same_site {
-            cookie = cookie.same_site(same_site);
-        }
         cookies.push(cookie);
     }
     Ok(cookies)

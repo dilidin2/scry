@@ -352,6 +352,13 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
 
 async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     let platform = platform::Platform::YouTube;
+
+    // The download step uses yt-dlp (an external dependency).
+    if !common.no_download && !paths::yt_dlp_installed() {
+        eprintln!("error: yt-dlp is not installed; required for YouTube video downloads");
+        return ExitCode::MissingDependency;
+    }
+
     let mut session = match new_session(platform.as_str(), id, common).await {
         Ok(s) => s,
         Err(e) => return e,
@@ -363,12 +370,14 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         no_download: common.no_download,
     };
 
+    let cookie_file = config::resolve_cookie_file(platform.as_str(), common.cookies.as_deref());
     let result = platforms::youtube::run(
         &session,
         url,
         id,
         &opts,
         &paths::downloads_dir(platform.as_str(), id),
+        cookie_file.as_deref(),
     )
     .await;
     let _ = session.close().await;
