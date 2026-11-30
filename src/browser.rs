@@ -169,11 +169,6 @@ impl BrowserSession {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// A locator for a CSS selector (auto-waiting).
-    pub fn locator(&self, selector: &str) -> playwright_rs::protocol::Locator {
-        self.page.locator(selector)
-    }
-
     /// Wait until a CSS selector is present in the DOM.
     pub async fn wait_for_selector(&self, selector: &str) -> Result<()> {
         self.page.locator(selector).wait_for(None).await

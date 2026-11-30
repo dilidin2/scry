@@ -280,22 +280,18 @@ fn has_media_marker(map: &serde_json::Map<String, Value>) -> bool {
 
 /// Scrape Instagram comments via the popup.
 pub async fn scrape_comments(session: &BrowserSession, max_comments: usize) -> Result<Vec<Comment>> {
-    // Step 1: click the comment icon (try candidates in order).
-    let candidates = [
-        r#"div[data-test-id="comment-icon"]"#,
-        r#"svg[data-test-id="comment-icon"]"#,
-        r#"[aria-label*="ommenti"]"#,
-        r#"[aria-label*="omment"]"#,
-        r#"div[placeholder="Commenta"]"#,
-        r#"input[placeholder*="omment"]"#,
-    ];
-    for sel in &candidates {
-        let locator = session.locator(sel);
-        // Try clicking with a short timeout; stop on first success.
-        if locator.click(None).await.is_ok() {
-            tracing::info!("[instagram] clicked comment icon via {sel}");
-            break;
-        }
+    // Step 1: click the comment icon. On the Reels page the comment icon is an
+    // `svg[aria-label="Comment"]`; there is one per visible reel, so we click the
+    // first one, which belongs to the current reel. SVG elements have no `.click()`
+    // method, so we dispatch a bubbling click event instead.
+    let click = r#"(() => {
+        const svgs = Array.from(document.querySelectorAll('svg[aria-label="Comment"]'));
+        if (!svgs.length) return false;
+        svgs[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+        return true;
+    })()"#;
+    if session.evaluate_value(click).await.is_ok_and(|v| v == "true") {
+        tracing::info!("[instagram] clicked comment icon");
     }
 
     // Step 2: poll for the comments to appear (max ~6 times, every 2s).
@@ -453,25 +449,18 @@ pub async fn extract_comments(session: &BrowserSession) -> Result<Vec<Comment>> 
                 return val;
             }
             function findCommentText(row) {
-                // Walk siblings after the permalink row looking for a text container.
-                let el = row;
-                let parent = row.parentElement;
-                while (parent) {
-                    // Look for a sibling after `el` that is a text container
-                    const next = el.nextSibling;
-                    if (next && next.nodeType === 1) {
-                        const txt = (next.textContent || '').trim();
-                        if (txt && !/^Rispondi$|^Reply$|^Commenta$/.test(txt)) {
-                            return next;
-                        }
+                // The comment text is the element sibling immediately after the
+                // permalink row (the row holds username + time + permalink).
+                // Do NOT walk up: an empty text sibling would otherwise pick up
+                // neighboring content (next comment, or the row's own actions).
+                let next = row.nextSibling;
+                while (next && next.nodeType !== 1) next = next.nextSibling;
+                if (next) {
+                    const txt = (next.textContent || '').trim();
+                    if (txt && !/^Rispondi$|^Reply$|^Commenta$/.test(txt)) {
+                        return next;
                     }
-                    if (!parent.parentElement) break;
-                    el = parent;
-                    parent = parent.parentElement;
                 }
-                // Fallback: the row's own text minus known fields
-                const txt = (row.textContent || '').trim();
-                if (txt) return row;
                 return null;
             }
         })()
