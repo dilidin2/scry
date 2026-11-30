@@ -105,7 +105,7 @@ impl BrowserSession {
 
     /// Block until the user presses Enter on stdin (runs on a worker thread so the
     /// runtime stays responsive).
-    async fn pause_interactive(&self) {
+    pub async fn pause_interactive(&self) {
         eprintln!("[browser] headful: solve the challenge in the browser, then press Enter to continue");
         let _ = tokio::task::spawn_blocking(|| {
             use std::io;

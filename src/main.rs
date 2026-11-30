@@ -54,6 +54,10 @@ struct CommonOpts {
     /// Launch the browser in a visible (non-headless) window.
     #[arg(long)]
     headful: bool,
+    /// Fetch TikTok comments (requires headful mode: the captcha is solved by a
+    /// human). Skipped by default so the pipeline stays fully automatic.
+    #[arg(long)]
+    tiktok_comments: bool,
     /// Export the session cookies to a Netscape file after the run.
     #[arg(long)]
     export_cookies: Option<String>,
@@ -186,7 +190,12 @@ async fn handle_pipeline(platform: &str, url: &str, common: &CommonOpts) -> Exit
 
 /// Set up the download dir and browser session for a platform run.
 /// Returns the session, or an exit code on failure (message already printed).
-async fn new_session(platform: &str, id: &str, common: &CommonOpts) -> Result<BrowserSession, ExitCode> {
+async fn new_session(
+    platform: &str,
+    id: &str,
+    headful: bool,
+    common: &CommonOpts,
+) -> Result<BrowserSession, ExitCode> {
     let cookie_file = config::resolve_cookie_file(platform, common.cookies.as_deref());
 
     let downloads_dir = paths::downloads_dir(platform, id);
@@ -203,7 +212,7 @@ async fn new_session(platform: &str, id: &str, common: &CommonOpts) -> Result<Br
     browser::BrowserSession::new(
         platform,
         cookie_file.as_ref(),
-        common.headful,
+        headful,
         common.export_cookies.clone().map(PathBuf::from),
     )
     .await
@@ -263,7 +272,7 @@ fn save_report(
 
 async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     let platform = platform::Platform::Instagram;
-    let mut session = match new_session(platform.as_str(), id, common).await {
+    let mut session = match new_session(platform.as_str(), id, common.headful, common).await {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -313,7 +322,9 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
 
 async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     let platform = platform::Platform::TikTok;
-    let mut session = match new_session(platform.as_str(), id, common).await {
+    // --tiktok-comments needs an interactive browser: force headful mode.
+    let headful = common.headful || common.tiktok_comments;
+    let mut session = match new_session(platform.as_str(), id, headful, common).await {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -322,6 +333,7 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         max_comments: common.max_comments,
         no_comments: common.no_comments,
         no_download: common.no_download,
+        tiktok_comments: common.tiktok_comments,
     };
 
     let result = platforms::tiktok::run(
@@ -373,7 +385,7 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         return ExitCode::MissingDependency;
     }
 
-    let mut session = match new_session(platform.as_str(), id, common).await {
+    let mut session = match new_session(platform.as_str(), id, common.headful, common).await {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -424,7 +436,7 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
 
 async fn handle_youtube_search(query: &str, common: &CommonOpts) -> ExitCode {
     let platform = platform::Platform::YouTube;
-    let mut session = match new_session(platform.as_str(), "search", common).await {
+    let mut session = match new_session(platform.as_str(), "search", common.headful, common).await {
         Ok(s) => s,
         Err(e) => return e,
     };

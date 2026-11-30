@@ -45,6 +45,9 @@ pub struct TikTokOpts {
     pub max_comments: usize,
     pub no_comments: bool,
     pub no_download: bool,
+    /// Fetch comments (requires headful mode + a human solving the captcha).
+    /// Skipped by default so the pipeline stays fully automatic.
+    pub tiktok_comments: bool,
 }
 
 /// Run the full TikTok pipeline. Returns the video + downloaded media + comments.
@@ -89,7 +92,11 @@ pub async fn run(
     };
 
     // 4. Comments.
-    let comments = if opts.no_comments {
+    // TikTok gates comment data behind an interactive captcha, so comments are
+    // only fetched with an explicit user request (`--tiktok-comments`); by
+    // default the pipeline stays fully automatic and the report shows no
+    // comments.
+    let comments = if opts.no_comments || !opts.tiktok_comments {
         Vec::new()
     } else {
         scrape_comments(session, opts.max_comments).await
@@ -237,6 +244,11 @@ fn extract_media_url(item: &Value) -> String {
 /// `DivCommentItemWrapper`. Comment content is lazy-loaded; items that have not
 /// loaded yet (skeleton placeholders) are skipped so the report never contains
 /// garbage.
+///
+/// TikTok gates comment data behind an interactive captcha ("Drag the slider to
+/// fit the puzzle"). This function is only called in headful mode with an
+/// explicit user request (`--tiktok-comments`): if the captcha shows up, the run
+/// pauses and the user solves it by hand before scraping continues.
 pub async fn scrape_comments(session: &BrowserSession, max_comments: usize) -> Result<Vec<Comment>> {
     // Click the "Comments" tab so the comment section is shown.
     let click = r#"(() => {
@@ -244,8 +256,43 @@ pub async fn scrape_comments(session: &BrowserSession, max_comments: usize) -> R
         const target = btns.find(b => (b.textContent||'').trim() === 'Comments' && (b.className||'').includes('tux-button__element'));
         if (target) target.click();
         return true;
-    })()"#;
+    })"#;
     session.evaluate_value(click).await.ok();
+
+    // The captcha appears with some probability when the comment section loads;
+    // poll for up to 15s (clicking the tab a second time mid-way, since some
+    // sessions only show it on the second click).
+    let mut captcha = false;
+    for i in 0..30 {
+        if i == 15 {
+            session.evaluate_value(click).await.ok();
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        if captcha_visible(session).await {
+            captcha = true;
+            break;
+        }
+    }
+
+    if captcha {
+        eprintln!("[tiktok] captcha detected: solve the puzzle in the browser, then press Enter to continue");
+        session.pause_interactive().await;
+        // Wait for the puzzle to disappear (the user solved it).
+        let mut solved = false;
+        for _ in 0..120 {
+            if !captcha_visible(session).await {
+                solved = true;
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        }
+        if !solved {
+            eprintln!("[tiktok] captcha not solved; skipping comments");
+            return Ok(Vec::new());
+        }
+        // Give the comment list a few seconds to reload after verification.
+        tokio::time::sleep(tokio::time::Duration::from_millis(5000)).await;
+    }
 
     // Scroll the page to load comments.
     for _ in 0..6 {
@@ -293,4 +340,15 @@ pub async fn scrape_comments(session: &BrowserSession, max_comments: usize) -> R
         comments.truncate(max_comments);
     }
     Ok(comments)
+}
+
+/// Returns true if the interactive captcha ("Drag the slider to fit the puzzle")
+/// is visible on the page.
+async fn captcha_visible(session: &BrowserSession) -> bool {
+    let js = r#"(() => Array.from(document.querySelectorAll('div, span, p, button')).some(el => (el.textContent || '').includes('Drag the slider to fit the puzzle')))"#;
+    session
+        .evaluate_value(js)
+        .await
+        .map(|s| s == "true")
+        .unwrap_or(false)
 }
