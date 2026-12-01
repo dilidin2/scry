@@ -61,18 +61,36 @@ pub fn extract_id(platform: Platform, url: &str) -> Result<String, String> {
     }
 }
 
-/// TikTok video id: from `/@user/video/<id>` or `/video/<id>`.
+/// TikTok content id: from `/@user/video/<id>`, `/video/<id>` or `/@user/photo/<id>`.
 fn extract_tiktok_id(url: &Url) -> Result<String, String> {
     let path = url.path();
-    // Match the last path segment after "/video/".
-    if let Some(idx) = path.rfind("/video/") {
-        let rest = &path[idx + "/video/".len()..];
-        let id = rest.split('/').next().unwrap_or("").trim();
-        if !id.is_empty() {
-            return Ok(id.to_string());
+    // Match the last path segment after "/video/" or "/photo/".
+    for segment in ["/video/", "/photo/"] {
+        if let Some(idx) = path.rfind(segment) {
+            let rest = &path[idx + segment.len()..];
+            let id = rest.split('/').next().unwrap_or("").trim();
+            if !id.is_empty() {
+                return Ok(id.to_string());
+            }
         }
     }
-    Err(format!("could not find TikTok video id in path: {path}"))
+    Err(format!("could not find TikTok content id in path: {path}"))
+}
+
+/// Normalize a TikTok URL to the canonical server-rendered page form.
+///
+/// Photo posts (`/photo/<id>`) are the same item as their `/video/<id>`
+/// equivalent, but only the latter is server-rendered (the `/photo/` path
+/// triggers an anti-bot captcha). Rewriting `/photo/` to `/video/` lets the
+/// same page fetch serve both videos and photos. Query params are dropped and
+/// the host is normalized to `www.tiktok.com`.
+pub fn canonical_tiktok_url(url: &str) -> String {
+    let u = match Url::parse(url) {
+        Ok(u) => u,
+        Err(_) => return url.to_string(),
+    };
+    let path = u.path().replace("/photo/", "/video/");
+    format!("https://www.tiktok.com{path}")
 }
 
 /// Instagram shortcode: from `/p/<shortcode>/`, `/reel/<shortcode>/`, `/<shortcode>/`.

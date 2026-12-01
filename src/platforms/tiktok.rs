@@ -1,26 +1,32 @@
 //! TikTok pipeline (Phase 2).
 //!
-//! Spec:
-//! - URL: always full share URL `/@user/video/<id>`; short link `vm.tiktok.com/...`
-//!   is followed via redirect.
-//! - Warmup: `https://www.tiktok.com/` (wait 6s), then the video page (wait 8s).
-//! - Metadata: JSON in `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">`
-//!   -> `__DEFAULT_SCOPE__` -> `webapp.video-detail` -> `itemInfo.itemStruct`
-//!   (older: `itemInfo.item`).
-//! - Media: `item.video.bitrateInfo[].PlayAddr.UrlList[0]` (fallback
-//!   `item.video.playAddr`); pick largest by size.
-//! - Download: browser request context, referer tiktok.com, 2 retries, >100KB.
+//! Strategy (no browser): use the `curl-impersonate` binary (Chrome TLS
+//! impersonation) + a logged-in session (Netscape cookies) for all HTTP.
+//!
+//! - URL: `/@user/video/<id>` (or `/@user/photo/<id>`). Photo posts are the
+//!   same item as their `/video/<id>` equivalent, and only the latter is
+//!   server-rendered, so the caller normalizes the URL (see
+//!   `platform::canonical_tiktok_url`).
+//! - Metadata: GET the video page -> embedded JSON
+//!   `__UNIVERSAL_DATA_FOR_REHYDRATION__` -> `__DEFAULT_SCOPE__` ->
+//!   `webapp.video-detail` -> `itemInfo.itemStruct` (older: `itemInfo.item`).
+//!   Photo posts: the images live in `itemStruct.imagePost.images[].imageURL.urlList[]`.
+//! - Media: videos from `item.video.bitrateInfo[].PlayAddr.UrlList[0]`
+//!   (fallback `item.video.playAddr`); photos from
+//!   `itemStruct.imagePost.images[].imageURL.urlList[0]`.
+//! - Comments: internal API `/api/comment/list/` (headless, no captcha).
 
+use std::io::Read;
 use std::path::Path;
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::browser::BrowserSession;
 use crate::comment::Comment;
-use crate::download::download_media;
+use crate::paths;
 
-/// Parsed TikTok video metadata.
+/// Parsed TikTok video/photo metadata.
 #[derive(Debug, Clone)]
 pub struct TikTokVideo {
     pub video_id: String,
@@ -36,7 +42,12 @@ pub struct TikTokVideo {
     pub hashtags: Vec<String>,
     pub music: String,
     pub create_time: String,
+    /// Primary media URL (video playAddr). Empty for photo posts.
     pub media_url: String,
+    /// Image URLs (photo posts), in order.
+    pub image_urls: Vec<String>,
+    /// Whether this item is a photo post.
+    pub is_photo: bool,
 }
 
 /// Options for the TikTok run.
@@ -45,82 +56,228 @@ pub struct TikTokOpts {
     pub max_comments: usize,
     pub no_comments: bool,
     pub no_download: bool,
-    /// Fetch comments (requires headful mode + a human solving the captcha).
-    /// Skipped by default so the pipeline stays fully automatic.
+    /// Fetch comments via the internal API (headless, no captcha). Skipped by
+    /// default so the pipeline stays fully automatic.
     pub tiktok_comments: bool,
 }
 
 /// Run the full TikTok pipeline. Returns the video + downloaded media + comments.
-pub async fn run(
-    session: &BrowserSession,
+///
+/// Synchronous (all HTTP goes through the curl-impersonate subprocess); callers
+/// should run it in a blocking context.
+pub fn run(
     url: &str,
     video_id: &str,
     opts: &TikTokOpts,
     downloads_dir: &Path,
+    cookie_file: Option<&Path>,
 ) -> Result<(TikTokVideo, Vec<String>, Vec<Comment>)> {
-    // 1. Warmup: root page, then the video page.
-    session.warmup("https://www.tiktok.com/", 6).await?;
-    session.goto(url, 8).await?;
+    // 1. Metadata: fetch the (canonical) page and parse the embedded JSON.
+    let html = retry(
+        || http_get_memory(url, cookie_file, &[]),
+        3,
+        "TikTok: page fetch",
+    )?;
+    let html = std::str::from_utf8(&html)
+        .with_context(|| "page response is not valid UTF-8")?;
+    let value = extract_rehydration_json(html)
+        .ok_or_else(|| anyhow::anyhow!("no rehydration JSON found on page (anti-bot wall or blocked IP?)"))?;
 
-    // 2. Metadata.
-    let value = extract_rehydration_json(session).await?;
-    let video = parse_metadata(&value, video_id, url)
+    let video = parse_metadata(&Some(value), video_id, url)
         .with_context(|| "failed to extract TikTok metadata (format change or not loaded?)")?;
     tracing::info!("[tiktok] metadata: author={} likes={:?}", video.author, video.digg_count);
 
-    // 3. Media download.
-    let downloaded = if opts.no_download || video.media_url.is_empty() {
+    // 2. Media download (video or photos).
+    let downloaded = if opts.no_download {
         Vec::new()
     } else {
         let mut downloaded = Vec::new();
-        let out = downloads_dir.join(format!("{}.mp4", video_id));
-        if let Ok(size) = download_media(
-            session.request_ctx(),
-            &video.media_url,
-            "https://www.tiktok.com/",
-            &out,
-            100 * 1024, // sanity check >100KB
-            2,
-        )
-        .await
-        {
-            downloaded.push(format!("{out:?} ({} bytes)", size));
-        } else {
-            tracing::warn!("[tiktok] failed to download video: {}", video.media_url);
+        if video.is_photo {
+            for (i, img_url) in video.image_urls.iter().enumerate() {
+                let out = downloads_dir.join(format!("photo_{i}.jpg"));
+                if let Ok(size) = http_download(img_url, cookie_file, &[], &out, 10 * 1024, true) {
+                    downloaded.push(format!("{out:?} ({} bytes)", size));
+                } else {
+                    tracing::warn!("[tiktok] failed to download image: {img_url}");
+                }
+            }
+        } else if !video.media_url.is_empty() {
+            let out = downloads_dir.join(format!("{video_id}.mp4"));
+            let referer = [("Referer", "https://www.tiktok.com/")];
+            if let Ok(size) = http_download(&video.media_url, cookie_file, &referer, &out, 100 * 1024, false) {
+                downloaded.push(format!("{out:?} ({} bytes)", size));
+            } else {
+                tracing::warn!("[tiktok] failed to download video: {}", video.media_url);
+            }
         }
         downloaded
     };
 
-    // 4. Comments.
-    // TikTok gates comment data behind an interactive captcha, so comments are
-    // only fetched with an explicit user request (`--tiktok-comments`); by
-    // default the pipeline stays fully automatic and the report shows no
-    // comments.
+    // 3. Comments.
+    // Comments are fetched from the internal API only on explicit user request
+    // (`--tiktok-comments`); by default the pipeline stays fully automatic and
+    // the report shows no comments.
     let comments = if opts.no_comments || !opts.tiktok_comments {
         Vec::new()
     } else {
-        scrape_comments(session, opts.max_comments).await
-            .with_context(|| "failed to scrape TikTok comments")?
+        fetch_comments(cookie_file, video_id, opts.max_comments)
+            .with_context(|| "failed to fetch TikTok comments")?
     };
 
     Ok((video, downloaded, comments))
 }
 
-/// Extract and parse the `__UNIVERSAL_DATA_FOR_REHYDRATION__` JSON from the page.
-pub async fn extract_rehydration_json(session: &BrowserSession) -> Result<Option<Value>> {
-    let js = r#"
-        (() => {
-            const s = document.querySelector('script[id="__UNIVERSAL_DATA_FOR_REHYDRATION__"]');
-            if (!s) return null;
-            try {
-                return JSON.parse(s.textContent);
-            } catch (e) {
-                return null;
+/// Perform a GET with the curl-impersonate binary, returning the response body
+/// in memory. The HTTP status is not returned; callers infer success from the
+/// body content (e.g. presence of the rehydration JSON).
+fn http_get_memory(
+    url: &str,
+    cookie_file: Option<&Path>,
+    headers: &[(&str, &str)],
+) -> Result<Vec<u8>> {
+    let bin = paths::curl_impersonate_path();
+    let mut cmd = Command::new(&bin);
+    if let Some(ca) = paths::ca_bundle_path() {
+        cmd.arg("--cacert").arg(&ca);
+    }
+    if let Some(cf) = cookie_file {
+        cmd.arg("-b").arg(cf);
+    }
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    cmd.args(["--location", "-s", "--compressed"]);
+    cmd.arg(url);
+    let out = cmd
+        .output()
+        .with_context(|| format!("failed to run curl-impersonate for {url}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow::anyhow!(
+            "curl-impersonate failed for {url} ({}): {}",
+            out.status,
+            err.trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Download `url` to `out_path` via the curl-impersonate binary.
+///
+/// Fails if the HTTP status is >= 400 or the resulting file is smaller than
+/// `min_bytes` (guards against HTML error pages / empty blobs). If
+/// `expect_image` is set, the file must start with a known image signature
+/// (JPEG/PNG/WebP), which catches HTML error pages of any size. Returns the
+/// number of bytes written.
+fn http_download(
+    url: &str,
+    cookie_file: Option<&Path>,
+    headers: &[(&str, &str)],
+    out_path: &Path,
+    min_bytes: u64,
+    expect_image: bool,
+) -> Result<u64> {
+    let bin = paths::curl_impersonate_path();
+    let mut cmd = Command::new(&bin);
+    if let Some(ca) = paths::ca_bundle_path() {
+        cmd.arg("--cacert").arg(&ca);
+    }
+    if let Some(cf) = cookie_file {
+        cmd.arg("-b").arg(cf);
+    }
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    cmd.args([
+        "--location",
+        "-s",
+        "--compressed",
+        "-o",
+        out_path.to_string_lossy().as_ref(),
+        "-w",
+        "%{http_code}",
+    ]);
+    cmd.arg(url);
+    let out = cmd
+        .output()
+        .with_context(|| format!("failed to run curl-impersonate for {url}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow::anyhow!(
+            "curl-impersonate failed for {url} ({}): {}",
+            out.status,
+            err.trim()
+        ));
+    }
+    let status: u32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .with_context(|| "failed to parse HTTP status from curl-impersonate")?;
+    if status >= 400 {
+        return Err(anyhow::anyhow!("download failed: HTTP {status} for {url}"));
+    }
+    let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    if bytes < min_bytes {
+        return Err(anyhow::anyhow!(
+            "download too small: {bytes} bytes < {min_bytes} for {url}"
+        ));
+    }
+    if expect_image && !looks_like_image(out_path) {
+        return Err(anyhow::anyhow!("downloaded content is not an image for {url}"));
+    }
+    Ok(bytes)
+}
+
+/// Returns true if the file starts with a known image magic signature
+/// (JPEG, PNG, or WebP).
+fn looks_like_image(path: &Path) -> bool {
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut head = [0u8; 16];
+    let n = match f.read(&mut head) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    match &head[..n] {
+        [0xFF, 0xD8, 0xFF, ..] => true, // JPEG
+        [0x89, b'P', b'N', b'G', ..] => true, // PNG
+        [b'R', b'I', b'F', b'F', _, _, _, b'W', b'E', b'B', b'P', ..] => true, // WebP
+        _ => false,
+    }
+}
+
+/// Run `f` up to `attempts` times, retrying on failure with a growing delay.
+fn retry<T>(mut f: impl FnMut() -> Result<T>, attempts: u32, what: &str) -> Result<T> {
+    let mut last: Option<Result<T>> = None;
+    for i in 1..=attempts {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if i < attempts {
+                    let delay = std::time::Duration::from_secs(i as u64);
+                    tracing::warn!(
+                        "[tiktok] {what}: attempt {i}/{attempts} failed: {e}; retrying in {delay:?}"
+                    );
+                    std::thread::sleep(delay);
+                }
+                last = Some(Err(e));
             }
-        })()
-    "#;
-    session.evaluate::<serde_json::Value, Option<Value>>(js, None).await
-        .with_context(|| "failed to extract rehydration JSON")
+        }
+    }
+    last.unwrap_or_else(|| Err(anyhow::anyhow!("{what}: failed after {attempts} attempts")))
+}
+
+/// Extract and parse the `__UNIVERSAL_DATA_FOR_REHYDRATION__` JSON from the page.
+pub fn extract_rehydration_json(html: &str) -> Option<Value> {
+    let marker = "__UNIVERSAL_DATA_FOR_REHYDRATION__";
+    let idx = html.find(marker)?;
+    // Find the opening `<script` before the marker and its closing `>`.
+    let script_start = html[..idx].rfind("<script")?;
+    let body_start = script_start + html[script_start..].find('>')? + 1;
+    let body_end = html[body_start..].find("</script>")? + body_start;
+    serde_json::from_str(&html[body_start..body_end]).ok()
 }
 
 /// Parse metadata from the rehydration JSON object.
@@ -185,8 +342,30 @@ pub fn parse_metadata(value: &Option<Value>, video_id: &str, url: &str) -> Resul
     let music = item.get("music").and_then(|m| m.get("title")).and_then(|t| t.as_str()).unwrap_or("").to_string();
     let create_time = item.get("createTime").and_then(|t| t.as_str()).unwrap_or("").to_string();
 
-    // Media URL: pick largest from bitrateInfo, fallback to playAddr.
+    // Media URL: pick largest from bitrateInfo, fallback to playAddr (videos).
     let media_url = extract_media_url(item);
+
+    // Photo posts: image URLs from imagePost.images[].imageURL.urlList[0].
+    let image_urls: Vec<String> = item
+        .get("imagePost")
+        .and_then(|ip| ip.get("images"))
+        .and_then(|imgs| imgs.as_array())
+        .map(|imgs| {
+            imgs.iter()
+                // imageURL.urlList is an array of URL strings; take the first.
+                .filter_map(|img| {
+                    img.get("imageURL")
+                        .and_then(|u| u.get("urlList"))
+                        .and_then(|l| l.as_array())
+                        .and_then(|l| l.first())
+                        .and_then(|u| u.as_str())
+                })
+                .filter(|u| !u.is_empty())
+                .map(|u| u.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_photo = !image_urls.is_empty();
 
     Ok(TikTokVideo {
         video_id: video_id.to_string(),
@@ -203,6 +382,8 @@ pub fn parse_metadata(value: &Option<Value>, video_id: &str, url: &str) -> Resul
         music,
         create_time,
         media_url,
+        image_urls,
+        is_photo,
     })
 }
 
@@ -238,117 +419,72 @@ fn extract_media_url(item: &Value) -> String {
     candidates.first().map(|(_, u)| u.clone()).unwrap_or_default()
 }
 
-/// Scrape TikTok comments by scrolling the comment section and extracting from the DOM.
+/// Fetch comments from the internal `/api/comment/list/` API.
 ///
-/// The comment section is behind the "Comments" tab and its items are
-/// `DivCommentItemWrapper`. Comment content is lazy-loaded; items that have not
-/// loaded yet (skeleton placeholders) are skipped so the report never contains
-/// garbage.
-///
-/// TikTok gates comment data behind an interactive captcha ("Drag the slider to
-/// fit the puzzle"). This function is only called in headful mode with an
-/// explicit user request (`--tiktok-comments`): if the captcha shows up, the run
-/// pauses and the user solves it by hand before scraping continues.
-pub async fn scrape_comments(session: &BrowserSession, max_comments: usize) -> Result<Vec<Comment>> {
-    // Click the "Comments" tab so the comment section is shown.
-    let click = r#"(() => {
-        const btns = Array.from(document.querySelectorAll('button'));
-        const target = btns.find(b => (b.textContent||'').trim() === 'Comments' && (b.className||'').includes('tux-button__element'));
-        if (target) target.click();
-        return true;
-    })"#;
-    session.evaluate_value(click).await.ok();
+/// The API is headless (no captcha). It is paginated (35 per page) and the
+/// result is sorted by likes (descending), matching the reference behavior.
+fn fetch_comments(
+    cookie_file: Option<&Path>,
+    video_id: &str,
+    max_comments: usize,
+) -> Result<Vec<Comment>> {
+    let mut all: Vec<Comment> = Vec::new();
+    let mut cursor: i64 = 0;
+    let mut page_no = 0;
+    while all.len() < max_comments && page_no < (max_comments / 35 + 1) {
+        let params = format!(
+            "aweme_id={video_id}&cursor={cursor}&count=35&current_region=US&aid=1988&item_id={video_id}&device_platform=webapp&app_language=en"
+        );
+        let url = format!("https://www.tiktok.com/api/comment/list/?{params}");
+        let body = retry(
+            || http_get_memory(&url, cookie_file, &[]),
+            3,
+            &format!("TikTok: comment API page {}", page_no + 1),
+        )?;
+        let data: Value = serde_json::from_slice(&body)
+            .with_context(|| "comment API returned invalid JSON")?;
 
-    // The captcha appears with some probability when the comment section loads;
-    // poll for up to 15s (clicking the tab a second time mid-way, since some
-    // sessions only show it on the second click).
-    let mut captcha = false;
-    for i in 0..30 {
-        if i == 15 {
-            session.evaluate_value(click).await.ok();
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-        if captcha_visible(session).await {
-            captcha = true;
+        let comments = match data.get("comments").and_then(|c| c.as_array()) {
+            Some(c) => c,
+            None => break, // no comments field (IP block or done)
+        };
+        if comments.is_empty() {
+            // Empty page: likely IP block or no more comments.
             break;
         }
-    }
-
-    if captcha {
-        eprintln!("[tiktok] captcha detected: solve the puzzle in the browser, then press Enter to continue");
-        session.pause_interactive().await;
-        // Wait for the puzzle to disappear (the user solved it).
-        let mut solved = false;
-        for _ in 0..120 {
-            if !captcha_visible(session).await {
-                solved = true;
-                break;
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        for c in comments {
+            let user = c
+                .get("user")
+                .and_then(|u| u.get("uniqueId"))
+                .or_else(|| c.get("user").and_then(|u| u.get("unique_id")))
+                .and_then(|u| u.as_str())
+                .unwrap_or("");
+            let text = c.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let likes = c.get("diggCount").or_else(|| c.get("digg_count")).and_then(|l| l.as_f64());
+            all.push(Comment {
+                permalink: String::new(),
+                username: user.to_string(),
+                text,
+                likes,
+                is_reply: false,
+                images: Vec::new(),
+                time: None,
+            });
         }
-        if !solved {
-            eprintln!("[tiktok] captcha not solved; skipping comments");
-            return Ok(Vec::new());
+
+        let has_more = data.get("hasMore").and_then(|h| h.as_bool()).unwrap_or(false);
+        if !has_more {
+            break;
         }
-        // Give the comment list a few seconds to reload after verification.
-        tokio::time::sleep(tokio::time::Duration::from_millis(5000)).await;
+        cursor = data.get("cursor").and_then(|c| c.as_i64()).unwrap_or(0);
+        if cursor == 0 {
+            break;
+        }
+        page_no += 1;
     }
 
-    // Scroll the page to load comments.
-    for _ in 0..6 {
-        let js = r#"window.scrollBy(0, 1200);"#;
-        session.evaluate_value(js).await.ok();
-        tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
-    }
-
-    let js = r#"
-        (() => {
-            const out = [];
-            const items = document.querySelectorAll('[class*="DivCommentItemWrapper"]');
-            for (const item of items) {
-                const content = item.querySelector('[class*="DivCommentContentWrapper"]');
-                if (!content) continue;
-                const split = content.querySelector('[class*="DivCommentSubContentSplitWrapper"]');
-                // username + text are the direct children of content other than the split wrapper
-                const kids = Array.from(content.children)
-                    .filter(k => !/[Cc]ommentSubContentSplitWrapper/.test(k.className || ''));
-                const username = (kids[0] && kids[0].textContent || '').trim();
-                const text = (kids[1] && kids[1].textContent || '').trim();
-                if (!text) continue; // skip skeleton / unloaded comments
-                // like count from the first element of the sub-content split
-                let likes = null;
-                if (split && split.children[0]) {
-                    const t = (split.children[0].textContent || '').trim();
-                    const m = /^([\d,]+)\s*([kKmM]?)\b/.exec(t);
-                    if (m) {
-                        let n = parseInt(m[1].replace(/,/g, ''), 10);
-                        if (m[2] === 'k' || m[2] === 'K') n *= 1000;
-                        else if (m[2] === 'm' || m[2] === 'M') n *= 1000000;
-                        likes = n;
-                    }
-                }
-                out.push({ permalink: '', username, text, likes, is_reply: false, images: [], time: null });
-            }
-            return out;
-        })()
-    "#;
-    let mut comments = session
-        .evaluate::<serde_json::Value, Vec<Comment>>(js, None)
-        .await
-        .with_context(|| "failed to evaluate TikTok comment extraction JS")?;
-    if comments.len() > max_comments {
-        comments.truncate(max_comments);
-    }
-    Ok(comments)
-}
-
-/// Returns true if the interactive captcha ("Drag the slider to fit the puzzle")
-/// is visible on the page.
-async fn captcha_visible(session: &BrowserSession) -> bool {
-    let js = r#"(() => Array.from(document.querySelectorAll('div, span, p, button')).some(el => (el.textContent || '').includes('Drag the slider to fit the puzzle')))"#;
-    session
-        .evaluate_value(js)
-        .await
-        .map(|s| s == "true")
-        .unwrap_or(false)
+    // Sort by likes (descending) and keep the top `max_comments`.
+    all.sort_by(|a, b| b.likes.unwrap_or(0.0).partial_cmp(&a.likes.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
+    all.truncate(max_comments);
+    Ok(all)
 }

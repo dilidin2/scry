@@ -54,8 +54,8 @@ struct CommonOpts {
     /// Launch the browser in a visible (non-headless) window.
     #[arg(long)]
     headful: bool,
-    /// Fetch TikTok comments (requires headful mode: the captcha is solved by a
-    /// human). Skipped by default so the pipeline stays fully automatic.
+    /// Fetch TikTok comments via the internal API (headless, no captcha).
+    /// Skipped by default so the pipeline stays fully automatic.
     #[arg(long)]
     tiktok_comments: bool,
     /// Export the session cookies to a Netscape file after the run.
@@ -322,12 +322,21 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
 
 async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     let platform = platform::Platform::TikTok;
-    // --tiktok-comments needs an interactive browser: force headful mode.
-    let headful = common.headful || common.tiktok_comments;
-    let mut session = match new_session(platform.as_str(), id, headful, common).await {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+
+    // The TikTok pipeline is browser-free: it uses the curl-impersonate binary
+    // (TLS impersonation + cookies). Missing dependency -> exit 3.
+    if !paths::curl_impersonate_installed() {
+        eprintln!("error: curl-impersonate is not installed; run `scry setup` first");
+        return ExitCode::MissingDependency;
+    }
+
+    let cookie_file = config::resolve_cookie_file(platform.as_str(), common.cookies.as_deref());
+
+    let downloads_dir = paths::downloads_dir(platform.as_str(), id);
+    if let Err(e) = paths::ensure_dir(&downloads_dir) {
+        eprintln!("error: cannot create download dir {downloads_dir:?}: {e}");
+        return ExitCode::PipelineError;
+    }
 
     let opts = platforms::tiktok::TikTokOpts {
         max_comments: common.max_comments,
@@ -336,18 +345,26 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         tiktok_comments: common.tiktok_comments,
     };
 
-    let result = platforms::tiktok::run(
-        &session,
-        url,
-        id,
-        &opts,
-        &paths::downloads_dir(platform.as_str(), id),
-    )
+    // Normalize the URL so photo posts (/photo/<id>) are fetched as the
+    // server-rendered /video/<id> page.
+    let canonical_url = platform::canonical_tiktok_url(url);
+    let id_owned = id.to_string();
+    let cookie_file_owned = cookie_file.clone();
+
+    // The pipeline is synchronous (subprocesses); run it on a blocking thread.
+    let result = tokio::task::spawn_blocking(move || {
+        platforms::tiktok::run(
+            &canonical_url,
+            &id_owned,
+            &opts,
+            &downloads_dir,
+            cookie_file_owned.as_deref(),
+        )
+    })
     .await;
-    let _ = session.close().await;
 
     match result {
-        Ok((video, downloaded, comments)) => save_report(
+        Ok(Ok((video, downloaded, comments))) => save_report(
             platform.as_str(),
             &video.video_id,
             &video.url,
@@ -364,11 +381,16 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                 "hashtags": video.hashtags,
                 "music": video.music,
                 "created_at": video.create_time,
+                "is_photo": video.is_photo,
             }),
             downloaded,
             comments,
             common.json,
         ),
+        Ok(Err(e)) => {
+            eprintln!("error: pipeline failed: {e}");
+            ExitCode::PipelineError
+        }
         Err(e) => {
             eprintln!("error: pipeline failed: {e}");
             ExitCode::PipelineError
@@ -474,6 +496,15 @@ async fn handle_auto(url: &str, common: &CommonOpts) -> ExitCode {
 async fn handle_setup(vision: bool, all: bool) -> ExitCode {
     let want_browser = all || !vision;
     let want_vision = all || vision;
+
+    // curl-impersonate is a core dependency (the browser-free TikTok pipeline).
+    // Install it on every setup so TikTok works out of the box.
+    eprintln!("Installing curl-impersonate...");
+    if let Err(e) = paths::install_curl_impersonate() {
+        eprintln!("error: curl-impersonate install failed: {e}");
+        return ExitCode::PipelineError;
+    }
+    eprintln!("curl-impersonate installed to {}.", paths::curl_impersonate_path().display());
 
     if want_browser {
         eprintln!("Installing Chromium browser...");
