@@ -10,16 +10,21 @@ use std::str::FromStr;
 mod browser;
 mod comment;
 mod config;
+mod consensus;
 mod download;
 mod error;
 mod paths;
 mod platform;
 mod platforms;
 mod report;
+mod stt;
+mod vision;
 
 use crate::browser::BrowserSession;
 use crate::comment::Comment;
+use crate::consensus::Consensus;
 use crate::error::ExitCode;
+use std::path::Path;
 
 /// Global CLI options shared by the pipeline subcommands.
 #[derive(Debug, Clone, Args)]
@@ -99,12 +104,16 @@ enum Command {
         #[command(flatten)]
         common: CommonOpts,
     },
-    /// One-time setup: browser (Chromium) and/or VLM model.
+    /// One-time setup: browser (Chromium) + curl-impersonate, and/or the
+    /// STT (whisper.cpp) and VLM (Qwen3.5) models.
     Setup {
-        /// Install the VLM model (~1GB).
+        /// Install the STT binary (whisper.cpp) + model.
+        #[arg(long)]
+        stt: bool,
+        /// Install the VLM model (~1GB) + binary (llama.cpp).
         #[arg(long)]
         vision: bool,
-        /// Browser + VLM.
+        /// Browser + curl-impersonate + STT + VLM.
         #[arg(long)]
         all: bool,
     },
@@ -159,7 +168,7 @@ async fn main() {
             }
         }
         Command::Auto { url, common } => handle_auto(url, common).await,
-        Command::Setup { vision, all } => handle_setup(*vision, *all).await,
+        Command::Setup { stt, vision, all } => handle_setup(*stt, *vision, *all).await,
     };
 
     std::process::exit(exit_code.as_code());
@@ -233,6 +242,11 @@ fn save_report(
     stats: serde_json::Value,
     media_files: Vec<String>,
     comments: Vec<Comment>,
+    transcript: Option<String>,
+    stt_info: Option<stt::SttInfo>,
+    visual: Option<String>,
+    consensus: Option<Consensus>,
+    failed_steps: Vec<String>,
     json: bool,
 ) -> ExitCode {
     let report = report::Report {
@@ -243,12 +257,13 @@ fn save_report(
         caption: caption.to_string(),
         description,
         stats,
-        transcript: None,
-        visual: None,
+        transcript,
+        stt: stt_info,
+        visual,
         media_files,
         comments,
-        consensus: None,
-        failed_steps: Vec::new(),
+        consensus,
+        failed_steps,
         generated_at: report::now_ts(),
     };
 
@@ -268,6 +283,111 @@ fn save_report(
         println!("Report saved to: {md_path}");
     }
     ExitCode::Ok
+}
+
+/// Find the video and image files in a downloads dir.
+///
+/// Returns `(Option<video path>, Vec<image paths>)`. Only the first video is
+/// returned (STT transcribes the first video; VLM samples its frames).
+fn find_media(downloads_dir: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut video = None;
+    let mut images = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(downloads_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            // yt-dlp may produce webm/mkv (e.g. YouTube 4K); accept the common
+            // video containers, not just mp4.
+            if matches!(ext, "mp4" | "webm" | "mkv" | "mov") {
+                video = Some(path);
+            } else if matches!(ext, "jpg" | "jpeg" | "png" | "webp") {
+                images.push(path);
+            }
+        }
+    }
+    (video, images)
+}
+
+/// Run the post-processing steps (STT, VLM, consensus) on the downloaded media.
+///
+/// Returns `(transcript, visual, consensus, failed_steps)`. Each failed step is
+/// recorded in `failed_steps` so the report can note what didn't work.
+fn run_post_processing(
+    downloads_dir: &Path,
+    no_stt: bool,
+    stt_model: &str,
+    language: Option<&str>,
+    vision: bool,
+    gpu: bool,
+    comments: &[Comment],
+    video_likes: Option<f64>,
+) -> (Option<stt::Transcript>, Option<String>, Option<Consensus>, Vec<String>) {
+    // SCRY_VLM_GPU=1 enables the GPU like --gpu (spec §"Env vars").
+    let gpu = gpu || std::env::var("SCRY_VLM_GPU").as_deref() == Ok("1");
+
+    let (video, images) = find_media(downloads_dir);
+    let mut failed_steps = Vec::new();
+    let mut transcript = None;
+    let mut visual = None;
+    let mut visual_parts: Vec<String> = Vec::new();
+
+    // STT: transcribe the video (if present and not skipped).
+    if !no_stt {
+        match &video {
+            Some(v) => {
+                if !stt::whisper_cli_installed() {
+                    failed_steps.push("STT: whisper-cli not installed; run `scry setup --stt`".to_string());
+                } else {
+                    match stt::transcribe_video(v, stt_model, language) {
+                        Ok(t) => transcript = Some(t),
+                        Err(e) => {
+                            tracing::warn!("[stt] failed: {e}");
+                            failed_steps.push(format!("STT: {e}"));
+                        }
+                    }
+                }
+            }
+            None => tracing::info!("[stt] skipped: no video downloaded"),
+        }
+    }
+
+    // VLM: describe the images and (if a video) its sampled frames.
+    if vision {
+        if !vision::vlm_cli_installed() {
+            failed_steps.push("VLM: llama-mtmd-cli not installed; run `scry setup --vision`".to_string());
+        } else {
+            for img in &images {
+                match vision::describe_image(img, gpu) {
+                    Ok(text) if !text.is_empty() => visual_parts.push(text),
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!("[vision] image failed: {e}");
+                        failed_steps.push(format!("VLM image {}: {e}", img.display()));
+                    }
+                }
+            }
+            if let Some(v) = &video {
+                match vision::describe_video(v, gpu) {
+                    Ok(text) if !text.is_empty() => visual_parts.push(text),
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!("[vision] video failed: {e}");
+                        failed_steps.push(format!("VLM video: {e}"));
+                    }
+                }
+            }
+            if !visual_parts.is_empty() {
+                visual_parts.dedup();
+                visual = Some(visual_parts.join("\n\n"));
+                tracing::info!("[vision] produced visual analysis");
+            }
+        }
+    }
+
+    // Consensus: like-based heuristic over the comments.
+    let consensus = consensus::analyze_comments(comments, video_likes);
+
+    (transcript, visual, consensus, failed_steps)
 }
 
 async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
@@ -294,25 +414,44 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     let _ = session.close().await;
 
     match result {
-        Ok((post, downloaded, comments)) => save_report(
-            platform.as_str(),
-            &post.shortcode,
-            &post.url,
-            &post.user,
-            &post.caption,
-            None,
-            serde_json::json!({
-                "likes": post.like_count,
-                "comments": post.comment_count,
-                "views": post.view_count,
-                "taken_at": post.taken_at,
-                "location": post.location,
-                "link": post.link,
-            }),
-            downloaded,
-            comments,
-            common.json,
-        ),
+        Ok((post, downloaded, comments)) => {
+            let video_likes = post.like_count.map(|l| l as f64);
+            let downloads_dir = paths::downloads_dir(platform.as_str(), id);
+            let (transcript, visual, consensus, failed_steps) = run_post_processing(
+                &downloads_dir,
+                common.no_stt,
+                &common.stt_model,
+                common.language.as_deref(),
+                common.vision,
+                common.gpu,
+                &comments,
+                video_likes,
+            );
+            save_report(
+                platform.as_str(),
+                &post.shortcode,
+                &post.url,
+                &post.user,
+                &post.caption,
+                None,
+                serde_json::json!({
+                    "likes": post.like_count,
+                    "comments": post.comment_count,
+                    "views": post.view_count,
+                    "taken_at": post.taken_at,
+                    "location": post.location,
+                    "link": post.link,
+                }),
+                downloaded,
+                comments,
+                transcript.as_ref().map(|t| t.text.clone()),
+                transcript.as_ref().map(|t| t.info.clone()),
+                visual,
+                consensus,
+                failed_steps,
+                common.json,
+            )
+        }
         Err(e) => {
             eprintln!("error: pipeline failed: {e}");
             ExitCode::PipelineError
@@ -364,29 +503,48 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     .await;
 
     match result {
-        Ok(Ok((video, downloaded, comments))) => save_report(
-            platform.as_str(),
-            &video.video_id,
-            &video.url,
-            &video.author,
-            &video.desc,
-            None,
-            serde_json::json!({
-                "plays": video.play_count,
-                "likes": video.digg_count,
-                "comments": video.comment_count,
-                "shares": video.share_count,
-                "collects": video.collect_count,
-                "verified": video.verified,
-                "hashtags": video.hashtags,
-                "music": video.music,
-                "created_at": video.create_time,
-                "is_photo": video.is_photo,
-            }),
-            downloaded,
-            comments,
-            common.json,
-        ),
+        Ok(Ok((video, downloaded, comments))) => {
+            let video_likes = video.digg_count.map(|l| l as f64);
+            let downloads_dir = paths::downloads_dir(platform.as_str(), id);
+            let (transcript, visual, consensus, failed_steps) = run_post_processing(
+                &downloads_dir,
+                common.no_stt,
+                &common.stt_model,
+                common.language.as_deref(),
+                common.vision,
+                common.gpu,
+                &comments,
+                video_likes,
+            );
+            save_report(
+                platform.as_str(),
+                &video.video_id,
+                &video.url,
+                &video.author,
+                &video.desc,
+                None,
+                serde_json::json!({
+                    "plays": video.play_count,
+                    "likes": video.digg_count,
+                    "comments": video.comment_count,
+                    "shares": video.share_count,
+                    "collects": video.collect_count,
+                    "verified": video.verified,
+                    "hashtags": video.hashtags,
+                    "music": video.music,
+                    "created_at": video.create_time,
+                    "is_photo": video.is_photo,
+                }),
+                downloaded,
+                comments,
+                transcript.as_ref().map(|t| t.text.clone()),
+                transcript.as_ref().map(|t| t.info.clone()),
+                visual,
+                consensus,
+                failed_steps,
+                common.json,
+            )
+        }
         Ok(Err(e)) => {
             eprintln!("error: pipeline failed: {e}");
             ExitCode::PipelineError
@@ -431,24 +589,43 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
     let _ = session.close().await;
 
     match result {
-        Ok((video, downloaded, comments)) => save_report(
-            platform.as_str(),
-            &video.video_id,
-            &video.url,
-            &video.channel,
-            &video.title,
-            Some(video.description),
-            serde_json::json!({
-                "views": video.view_count,
-                "likes": video.like_count,
-                "comments": video.comment_count,
-                "duration": video.duration,
-                "published_at": video.published_at,
-            }),
-            downloaded,
-            comments,
-            common.json,
-        ),
+        Ok((video, downloaded, comments)) => {
+            let video_likes = video.like_count.map(|l| l as f64);
+            let downloads_dir = paths::downloads_dir(platform.as_str(), id);
+            let (transcript, visual, consensus, failed_steps) = run_post_processing(
+                &downloads_dir,
+                common.no_stt,
+                &common.stt_model,
+                common.language.as_deref(),
+                common.vision,
+                common.gpu,
+                &comments,
+                video_likes,
+            );
+            save_report(
+                platform.as_str(),
+                &video.video_id,
+                &video.url,
+                &video.channel,
+                &video.title,
+                Some(video.description),
+                serde_json::json!({
+                    "views": video.view_count,
+                    "likes": video.like_count,
+                    "comments": video.comment_count,
+                    "duration": video.duration,
+                    "published_at": video.published_at,
+                }),
+                downloaded,
+                comments,
+                transcript.as_ref().map(|t| t.text.clone()),
+                transcript.as_ref().map(|t| t.info.clone()),
+                visual,
+                consensus,
+                failed_steps,
+                common.json,
+            )
+        }
         Err(e) => {
             eprintln!("error: pipeline failed: {e}");
             ExitCode::PipelineError
@@ -493,8 +670,11 @@ async fn handle_auto(url: &str, common: &CommonOpts) -> ExitCode {
     handle_pipeline(platform.as_str(), url, common).await
 }
 
-async fn handle_setup(vision: bool, all: bool) -> ExitCode {
-    let want_browser = all || !vision;
+async fn handle_setup(stt: bool, vision: bool, all: bool) -> ExitCode {
+    // No flags at all => install the browser (the common case). A specific flag
+    // targets only that component. `--all` installs everything.
+    let want_browser = all || (!stt && !vision);
+    let want_stt = all || stt;
     let want_vision = all || vision;
 
     // curl-impersonate is a core dependency (the browser-free TikTok pipeline).
@@ -515,9 +695,37 @@ async fn handle_setup(vision: bool, all: bool) -> ExitCode {
         eprintln!("Browser installed to {}.", paths::browsers_dir().display());
     }
 
+    if want_stt {
+        eprintln!("Installing STT (whisper.cpp) — builds the binary, then downloads the model...");
+        if let Err(e) = stt::install_whisper_cli() {
+            eprintln!("error: whisper.cpp install failed: {e}");
+            return ExitCode::PipelineError;
+        }
+        eprintln!("whisper-cli installed to {}.", stt::whisper_cli_path().display());
+        if let Err(e) = stt::install_whisper_model("small") {
+            eprintln!("error: whisper model download failed: {e}");
+            return ExitCode::PipelineError;
+        }
+        eprintln!("whisper model installed to {}.", stt::whisper_model_path("small").display());
+        if let Err(e) = stt::install_vad_model() {
+            eprintln!("error: VAD model download failed: {e}");
+            return ExitCode::PipelineError;
+        }
+        eprintln!("VAD model installed to {}.", stt::vad_model_path().display());
+    }
+
     if want_vision {
-        eprintln!("error: VLM model install not implemented yet (Phase 3)");
-        return ExitCode::PipelineError;
+        eprintln!("Installing VLM (llama.cpp) — builds the binary, then downloads the model (~1GB)...");
+        if let Err(e) = vision::install_vlm_cli() {
+            eprintln!("error: llama.cpp install failed: {e}");
+            return ExitCode::PipelineError;
+        }
+        eprintln!("llama-mtmd-cli installed to {}.", vision::vlm_cli_path().display());
+        if let Err(e) = vision::install_vlm_model() {
+            eprintln!("error: VLM model download failed: {e}");
+            return ExitCode::PipelineError;
+        }
+        eprintln!("VLM model installed to {}.", vision::vlm_model_dir().display());
     }
 
     ExitCode::Ok

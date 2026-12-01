@@ -183,6 +183,28 @@ pub fn install_curl_impersonate() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Download `url` to `dest` using the system `curl` (following redirects).
+pub fn download_file(url: &str, dest: &Path) -> std::io::Result<()> {
+    let out = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "-o",
+            dest.to_string_lossy().as_ref(),
+            url,
+        ])
+        .output()
+        .map_err(std::io::Error::other)?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "download failed for {url}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(())
+}
+
 /// Compute the SHA256 hex digest of a file via the system `sha256sum`.
 fn sha256_of(path: &Path) -> std::io::Result<String> {
     let out = std::process::Command::new("sha256sum").arg(path).output()?;

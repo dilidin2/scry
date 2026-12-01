@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::comment::Comment;
+use crate::consensus::Consensus;
+use crate::stt::SttInfo;
 
 /// The full report for one run.
 #[derive(Debug, Clone, Serialize)]
@@ -25,13 +27,15 @@ pub struct Report {
     pub stats: serde_json::Value,
     /// Transcript from STT (Phase 3).
     pub transcript: Option<String>,
+    /// STT metadata: language, realtime factor, timestamped segments (Phase 3).
+    pub stt: Option<SttInfo>,
     /// Visual analysis from VLM (Phase 3).
     pub visual: Option<String>,
     /// Downloaded media file paths.
     pub media_files: Vec<String>,
     pub comments: Vec<Comment>,
     /// Community consensus (Phase 3).
-    pub consensus: Option<String>,
+    pub consensus: Option<Consensus>,
     /// Steps that failed, with the reason (spec §5).
     pub failed_steps: Vec<String>,
     pub generated_at: String,
@@ -68,8 +72,40 @@ impl Report {
 
         if let Some(t) = &self.transcript {
             md.push_str("## Transcript\n\n");
-            md.push_str(t);
-            md.push_str("\n\n");
+            if t.trim().is_empty() {
+                // VAD found no speech (e.g. a music video): say so explicitly
+                // instead of rendering an empty section with "n/d" metadata.
+                md.push_str("Nessun speech rilevato nel video (VAD).\n\n");
+            } else {
+                let segments = self.stt.as_ref().map(|i| &i.segments);
+                if let Some(info) = &self.stt {
+                    let lang = info.language.as_deref().unwrap_or("n/d");
+                    let rt = info
+                        .realtime_factor
+                        .map(|f| format!("{f:.2}x"))
+                        .unwrap_or_else(|| "n/d".to_string());
+                    md.push_str(&format!("Lingua: {lang} | Fattore realtime: {rt}\n\n"));
+                }
+                // Spec: "testo con timestamp per segmento" — render the
+                // timestamped segments when available, else the plain text.
+                match segments {
+                    Some(segs) if !segs.is_empty() => {
+                        for seg in segs {
+                            md.push_str(&format!(
+                                "[{} --> {}] {}\n",
+                                fmt_ts(seg.start),
+                                fmt_ts(seg.end),
+                                seg.text
+                            ));
+                        }
+                    }
+                    _ => {
+                        md.push_str(t);
+                        md.push('\n');
+                    }
+                }
+                md.push('\n');
+            }
         }
 
         if let Some(v) = &self.visual {
@@ -108,9 +144,7 @@ impl Report {
         }
 
         if let Some(c) = &self.consensus {
-            md.push_str("## Consenso\n\n");
-            md.push_str(c);
-            md.push_str("\n\n");
+            md.push_str(&consensus_to_markdown(c));
         }
 
         if !self.failed_steps.is_empty() {
@@ -140,6 +174,13 @@ impl Report {
         std::fs::write(&json_path, self.to_json())?;
         Ok(md_path.to_string_lossy().to_string())
     }
+}
+
+/// Format seconds as `MM:SS.mmm` (transcript segment timestamps).
+fn fmt_ts(secs: f64) -> String {
+    let m = (secs / 60.0).floor() as i64;
+    let s = secs - m as f64 * 60.0;
+    format!("{m:02}:{s:06.3}")
 }
 
 /// Timestamp `YYYYMMDD_HHMMSS`.
@@ -192,5 +233,116 @@ fn pretty_num(n: f64) -> String {
         format!("{}", n as i64)
     } else {
         format!("{n}")
+    }
+}
+
+/// Render the consensus section as markdown.
+fn consensus_to_markdown(c: &Consensus) -> String {
+    let mut md = String::new();
+    md.push_str("## Consenso\n\n");
+
+    let video_likes = match &c.video_likes {
+        Some(v) => format!(" (like video: {})", pretty_num(*v)),
+        None => String::new(),
+    };
+    md.push_str(&format!(
+        "Analisi di {} commenti{}.\n\n",
+        c.total_analyzed, video_likes
+    ));
+
+    for cc in &c.comments {
+        md.push_str(&format!(
+            "{}. @{} {} ({} like) — {}\n",
+            cc.rank,
+            cc.username,
+            cc.text,
+            pretty_num(cc.likes),
+            cc.reliability
+        ));
+    }
+    md.push('\n');
+    md.push_str(&format!(
+        "Distribuzione: {} high, {} medium, {} low\n\n",
+        c.high, c.medium, c.low
+    ));
+    md.push_str(
+        "Nota: l'affidabilità è un'euristica basata sui like — chi è d'accordo dà il like, quindi un \
+         commento che raccoglie una quota significativa dei like del video è validato dalla community. \
+         Lo stance (acordo/disaccordo) lo decide chi legge il commento stesso.\n\n",
+    );
+    md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stt::Segment;
+
+    fn sample_report() -> Report {
+        Report {
+            platform: "tiktok".to_string(),
+            id: "123".to_string(),
+            url: "https://example.com".to_string(),
+            author: "Test".to_string(),
+            caption: "caption".to_string(),
+            description: None,
+            stats: serde_json::json!({}),
+            transcript: None,
+            stt: None,
+            visual: None,
+            media_files: Vec::new(),
+            comments: Vec::new(),
+            consensus: None,
+            failed_steps: Vec::new(),
+            generated_at: "20260101_000000".to_string(),
+        }
+    }
+
+    #[test]
+    fn empty_transcript_renders_no_speech_note() {
+        let mut r = sample_report();
+        r.transcript = Some(String::new());
+        r.stt = Some(SttInfo {
+            language: None,
+            realtime_factor: None,
+            segments: Vec::new(),
+        });
+        let md = r.to_markdown();
+        assert!(
+            md.contains("Nessun speech rilevato nel video (VAD)."),
+            "missing no-speech note: {md}"
+        );
+        assert!(
+            !md.contains("Lingua: n/d"),
+            "empty transcript must not render n/d metadata: {md}"
+        );
+    }
+
+    #[test]
+    fn transcript_renders_timestamped_segments() {
+        let mut r = sample_report();
+        r.transcript = Some("hello world".to_string());
+        r.stt = Some(SttInfo {
+            language: Some("en".to_string()),
+            realtime_factor: Some(0.5),
+            segments: vec![Segment {
+                start: 0.13,
+                end: 4.27,
+                text: "hello world".into(),
+            }],
+        });
+        let md = r.to_markdown();
+        assert!(
+            md.contains("[00:00.130 --> 00:04.270] hello world"),
+            "missing timestamped segment: {md}"
+        );
+        assert!(md.contains("Lingua: en | Fattore realtime: 0.50x"), "{md}");
+    }
+
+    #[test]
+    fn fmt_ts_formats_seconds() {
+        assert_eq!(fmt_ts(0.0), "00:00.000");
+        assert_eq!(fmt_ts(4.27), "00:04.270");
+        assert_eq!(fmt_ts(65.5), "01:05.500");
     }
 }

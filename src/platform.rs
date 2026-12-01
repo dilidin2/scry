@@ -42,6 +42,9 @@ pub fn detect(url: &str) -> Result<Platform, String> {
         Err(e) => return Err(format!("invalid URL {url:?}: {e}")),
     };
     let host = url.domain().unwrap_or("");
+    // Normalize away a leading "www." so both tiktok.com and www.tiktok.com
+    // resolve to the same platform.
+    let host = host.strip_prefix("www.").unwrap_or(host);
     match host {
         "tiktok.com" | "vm.tiktok.com" => Ok(Platform::TikTok),
         "instagram.com" => Ok(Platform::Instagram),
