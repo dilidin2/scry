@@ -72,15 +72,15 @@ To (re)create them: run any pipeline with `--headful`, log in manually in the vi
 | `--no-comments` / `--no-download` / `--no-stt` | Skip that step |
 | `--stt-model tiny\|base\|small\|medium\|large-v3` | STT model (default `small`) |
 | `--language <code>` | Force the transcript language (default: auto-detect) |
-| `-v` / `--vision` | VLM analysis of frames/images (local Qwen3.5) |
-| `--gpu` | Run the VLM on the GPU (if your llama.cpp build supports it) |
+| `-v` / `--vision` | Enable the local VLM (off by default; master switch — required for `--frames`, `--scenes`, `--gpu`) |
+| `--gpu` | Run the VLM on the GPU (requires `--vision`; only if your llama.cpp build supports it) |
 | `--cookies <file>` | Use a specific Netscape cookie file |
 | `--headful` | Visible browser (to solve login/challenges by hand) |
 | `--export-cookies <file>` | Save the session cookies (Netscape) at the end |
 | `--tiktok-comments` | Scrape TikTok comments via the internal API (off by default) |
 | `--long-form` | Allow full STT on videos longer than 10 minutes |
-| `--frames <ts1,ts2,...>` | VLM at specific timestamps instead of 3-frame sampling |
-| `--scenes` | VLM at scene changes (ffmpeg `scdet`) instead of 3-frame sampling |
+| `--frames <ts1,ts2,...>` | VLM at specific timestamps instead of 3-frame sampling (requires `--vision`) |
+| `--scenes` | VLM at scene changes (ffmpeg `scdet`) instead of 3-frame sampling (requires `--vision`) |
 | `--scene-threshold N` | `scdet` sensitivity for `--scenes` (default 10; higher = fewer, stronger cuts) |
 | `--max-scenes N` | Max scenes analyzed by `--scenes` (default 10) |
 | `--json` | JSON report on stdout (logs go to stderr) |
@@ -91,7 +91,7 @@ Videos over 10 minutes skip STT by default (transcribing 44 minutes of audio tak
 
 1. `scry youtube <url> --long-form` → full timestamped transcript (slow, expected).
 2. Read the transcript and pick the moments that matter.
-3. `scry youtube <url> --frames 00:01:30,5:00` → the VLM describes the frame at each timestamp, labeled `[@ HH:MM:SS]`. This reuses the existing download and skips STT, so it is fast. Run it again with other timestamps as needed.
+3. `scry youtube <url> -v --frames 00:01:30,5:00` → the VLM describes the frame at each timestamp, labeled `[@ HH:MM:SS]`. This reuses the existing download and skips STT, so it is fast. Run it again with other timestamps as needed.
 
 Timestamps accept `HH:MM:SS`, `MM:SS`, or plain seconds.
 
@@ -100,7 +100,7 @@ Timestamps accept `HH:MM:SS`, `MM:SS`, or plain seconds.
 Instead of picking timestamps by hand, let scry find the visual cuts:
 
 ```bash
-scry youtube <url> --scenes --max-scenes 10
+scry youtube <url> -v --scenes --max-scenes 10
 ```
 
 How it works: a full ffmpeg decode pass runs the `scdet` filter, which scores

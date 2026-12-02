@@ -47,7 +47,8 @@ struct CommonOpts {
     /// Language code for STT (default auto-detect, Phase 3).
     #[arg(long)]
     language: Option<String>,
-    /// Enable local VLM vision analysis (Phase 3).
+    /// Enable the local VLM (off by default; master switch). Required for
+    /// `--frames`, `--scenes` and `--gpu`.
     #[arg(short = 'v', long = "vision")]
     vision: bool,
     /// Run VLM on GPU (optional, Phase 3).
@@ -69,16 +70,16 @@ struct CommonOpts {
     long_form: bool,
     /// VLM: analyze the video at these timestamps instead of the default
     /// 3-frame sampling. Comma-separated `HH:MM:SS`, `MM:SS` or seconds
-    /// (e.g. `--frames 00:01:30,90,5:00`). Implies `-v` and skips STT —
-    /// the intended workflow is: transcribe once, read the transcript, then
-    /// inspect the moments that matter.
+    /// (e.g. `--frames 00:01:30,90,5:00`). Requires `-v/--vision` and skips
+    /// STT — the intended workflow is: transcribe once, read the transcript,
+    /// then inspect the moments that matter.
     #[arg(long)]
     frames: Option<String>,
     /// VLM: analyze the video at scene changes (ffmpeg `scdet`) instead of
     /// the default 3-frame sampling. Cuts closer than 1s are deduplicated,
     /// and when there are more than `--max-scenes` the highest-scoring cut
     /// of each equal time bucket is kept (spread across the timeline).
-    /// Implies `-v` and skips STT.
+    /// Requires `-v/--vision` and skips STT.
     #[arg(long)]
     scenes: bool,
     /// `scdet` scene-change threshold for `--scenes` (default 10; higher =
@@ -205,6 +206,14 @@ async fn main() {
 
 /// Dispatch a pipeline command. Returns the exit code.
 async fn handle_pipeline(platform: &str, url: &str, common: &CommonOpts) -> ExitCode {
+    // The VLM is off by default; `--vision` is the master switch. The
+    // VLM-only flags select *which* frames to analyze — they do not turn
+    // the VLM on, so they require it.
+    if (common.frames.is_some() || common.scenes || common.gpu) && !common.vision {
+        eprintln!("error: --frames/--scenes/--gpu require --vision (the VLM is off by default)");
+        return ExitCode::UsageError;
+    }
+
     let platform = match platform::Platform::from_str(platform) {
         Ok(p) => p,
         Err(_) => return ExitCode::UsageError,
@@ -417,9 +426,10 @@ fn run_post_processing(
         }
     }
 
-    // VLM: describe the images and (if a video) its sampled frames — or the
-    // exact `--frames` timestamps / `--scenes` scene-change frames when given.
-    if vision || frames_ts.is_some() || scenes.is_some() {
+    // VLM (only when --vision): describe the images and (if a video) its
+    // sampled frames — or the exact `--frames` timestamps / `--scenes`
+    // scene-change frames when given.
+    if vision {
         if !vision::vlm_cli_installed() {
             failed_steps.push("VLM: llama-mtmd-cli not installed; run `scry setup --vision`".to_string());
         } else {

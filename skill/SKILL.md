@@ -48,10 +48,10 @@ STT is skipped by default on long videos — transcribing 44 min of audio takes
 
 1. `scry youtube <url> --long-form` → full timestamped transcript (slow, expected).
 2. Read the transcript and pick the moments that matter.
-3. `scry youtube <url> --frames 00:01:30,5:00` → the VLM describes the frame at
-   each timestamp, labeled `[@ HH:MM:SS]`. This reuses the existing download
+3. `scry youtube <url> -v --frames 00:01:30,5:00` → the VLM describes the frame
+   at each timestamp, labeled `[@ HH:MM:SS]`. This reuses the existing download
    and skips STT, so it is fast. Run it again with other timestamps as needed.
-4. Or let scry pick the moments: `scry youtube <url> --scenes` → scene
+4. Or let scry pick the moments: `scry youtube <url> -v --scenes` → scene
    detection (ffmpeg `scdet`) finds the visual cuts and the VLM describes up
    to `--max-scenes` (default 10) of them, spread across the timeline
    (highest-scoring cut per time bucket). Scene detection itself is cheap
@@ -63,10 +63,11 @@ Timestamps accept `HH:MM:SS`, `MM:SS`, or plain seconds.
 ## Useful options
 
 - `--json` — JSON report on stdout (logs go to stderr).
-- `-v/--vision` — VLM analysis of frames/images (local Qwen3.5).
-- `--gpu` — run the VLM on the GPU instead of CPU.
-- `--scenes` — VLM at scene changes instead of 3-frame sampling (implies `-v`,
-  skips STT, reuses the download on YouTube).
+- `-v/--vision` — enable the local VLM (off by default; master switch).
+  Required for `--frames`, `--scenes` and `--gpu`.
+- `--gpu` — run the VLM on the GPU instead of CPU (requires `-v`).
+- `--scenes` — VLM at scene changes instead of 3-frame sampling (requires
+  `-v`; skips STT, reuses the download on YouTube).
 - `--scene-threshold N` — scdet sensitivity for `--scenes` (default 10; higher
   = fewer, stronger cuts).
 - `--max-scenes N` — cap on scenes analyzed by `--scenes` (default 10).
