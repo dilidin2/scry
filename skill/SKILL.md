@@ -1,0 +1,67 @@
+---
+name: scry
+description: Turn a TikTok, Instagram or YouTube link into an LLM-readable report (metadata, timestamped transcript, comments, like-based consensus, optional VLM frame analysis). Use whenever the user shares a TikTok/Instagram/YouTube URL — video, reel, post, photo or carousel — and wants its content, transcript, summary or analysis, even if they never mention scry by name.
+---
+
+# scry
+
+scry downloads the media from a social link and writes a report (`.md` + `.json`) to `/tmp/scry/output/`. Run the pipeline, read the `.md` report, and answer from it.
+
+## Commands
+
+```bash
+scry tiktok <url>              # browser-free (curl-impersonate)
+scry instagram <url>           # reel or post (video/photo/carousel)
+scry youtube <url>             # video
+scry youtube search "<query>"  # search results, numbered list
+scry auto <url>                # detect the platform from the URL
+```
+
+## Reading the report
+
+The last stdout line says where the report was saved:
+`Report saved to: /tmp/scry/output/<timestamp>-<platform>-<id>.md`.
+Read that file. Sections: caption/description, stats, Transcript (timestamped
+segments `[mm:ss.xxx --> mm:ss.xxx]`), Media files, Top comments, Consenso
+(like-based comment analysis), Step falliti (steps that failed, if any).
+The `.json` next to it has the same data machine-readable (`stt.segments[]`
+carries the timestamps).
+
+## Long-form YouTube (videos >10 min)
+
+STT is skipped by default on long videos — transcribing 44 min of audio takes
+~15 min of CPU. The report notes it under "Step falliti". Workflow:
+
+1. `scry youtube <url> --long-form` → full timestamped transcript (slow, expected).
+2. Read the transcript and pick the moments that matter.
+3. `scry youtube <url> --frames 00:01:30,5:00` → the VLM describes the frame at
+   each timestamp, labeled `[@ HH:MM:SS]`. This reuses the existing download
+   and skips STT, so it is fast. Run it again with other timestamps as needed.
+
+Timestamps accept `HH:MM:SS`, `MM:SS`, or plain seconds.
+
+## Useful options
+
+- `--json` — JSON report on stdout (logs go to stderr).
+- `-v/--vision` — VLM analysis of frames/images (local Qwen3.5).
+- `--gpu` — run the VLM on the GPU instead of CPU.
+- `--max-comments N` (default 30), `--no-comments`.
+- `--no-stt`, `--stt-model tiny|base|small|medium|large-v3`, `--language <code>`.
+- `--cookies <file>` (Netscape), `--headful` (visible browser), `--export-cookies <file>`.
+- `--tiktok-comments` — TikTok comments via the internal API (off by default).
+
+## Setup (once)
+
+`scry setup --all` installs Chromium, curl-impersonate, whisper.cpp + model,
+and the VLM model. Instagram/YouTube need valid cookies in
+`~/.config/scry/<platform>_cookies.txt`; if a run dies on a login wall, re-run
+with `--headful`, log in manually, then re-run with `--export-cookies` to save.
+
+## Gotchas
+
+- Exit codes: 0 ok, 1 pipeline error, 2 usage/URL error, 3 missing dependency.
+- Music-only videos: the report says "Nessun speech rilevato nel video (VAD)" —
+  that is correct, not an error.
+- Photos and carousels have no transcript (STT is skipped automatically).
+- Reports are per-run under `/tmp/scry/output/`; downloads persist in
+  `/tmp/scry/downloads/` and are reused by `--frames`.

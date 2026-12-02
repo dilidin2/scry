@@ -63,6 +63,17 @@ struct CommonOpts {
     /// Skipped by default so the pipeline stays fully automatic.
     #[arg(long)]
     tiktok_comments: bool,
+    /// Allow full STT transcription of long videos (>10 min). Without this
+    /// flag, STT is skipped on long videos (the report says so).
+    #[arg(long)]
+    long_form: bool,
+    /// VLM: analyze the video at these timestamps instead of the default
+    /// 3-frame sampling. Comma-separated `HH:MM:SS`, `MM:SS` or seconds
+    /// (e.g. `--frames 00:01:30,90,5:00`). Implies `-v` and skips STT —
+    /// the intended workflow is: transcribe once, read the transcript, then
+    /// inspect the moments that matter.
+    #[arg(long)]
+    frames: Option<String>,
     /// Export the session cookies to a Netscape file after the run.
     #[arg(long)]
     export_cookies: Option<String>,
@@ -104,6 +115,9 @@ enum Command {
         #[command(flatten)]
         common: CommonOpts,
     },
+    /// Install the scry skill (SKILL.md) into the standard personal skill
+    /// directory that AI agents load from.
+    Skill,
     /// One-time setup: browser (Chromium) + curl-impersonate, and/or the
     /// STT (whisper.cpp) and VLM (Qwen3.5) models.
     Setup {
@@ -168,6 +182,7 @@ async fn main() {
             }
         }
         Command::Auto { url, common } => handle_auto(url, common).await,
+        Command::Skill => handle_skill(),
         Command::Setup { stt, vision, all } => handle_setup(*stt, *vision, *all).await,
     };
 
@@ -308,6 +323,19 @@ fn find_media(downloads_dir: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
     (video, images)
 }
 
+/// Videos longer than this (seconds) are "long-form": STT is skipped unless
+/// `--long-form` is given (transcribing a 44-min video takes ~15 min of CPU).
+const LONG_FORM_THRESHOLD_SECS: f64 = 600.0;
+
+/// Parse the `--frames` spec; `None` passes through, a malformed spec is a
+/// usage error (exit 2).
+fn parse_frames_arg(spec: &Option<String>) -> Result<Option<Vec<f64>>, String> {
+    match spec {
+        None => Ok(None),
+        Some(s) => vision::parse_timestamps(s).map(Some).map_err(|e| e.to_string()),
+    }
+}
+
 /// Run the post-processing steps (STT, VLM, consensus) on the downloaded media.
 ///
 /// Returns `(transcript, visual, consensus, failed_steps)`. Each failed step is
@@ -321,6 +349,8 @@ fn run_post_processing(
     gpu: bool,
     comments: &[Comment],
     video_likes: Option<f64>,
+    long_form: bool,
+    frames_ts: Option<&[f64]>,
 ) -> (Option<stt::Transcript>, Option<String>, Option<Consensus>, Vec<String>) {
     // SCRY_VLM_GPU=1 enables the GPU like --gpu (spec §"Env vars").
     let gpu = gpu || std::env::var("SCRY_VLM_GPU").as_deref() == Ok("1");
@@ -332,10 +362,25 @@ fn run_post_processing(
     let mut visual_parts: Vec<String> = Vec::new();
 
     // STT: transcribe the video (if present and not skipped).
-    if !no_stt {
+    // `--frames` mode skips STT entirely: the caller already has the
+    // transcript, and re-running it on a long video would waste the very
+    // time this mode exists to save.
+    if !no_stt && frames_ts.is_none() {
         match &video {
             Some(v) => {
-                if !stt::whisper_cli_installed() {
+                // Long-form gate: videos over the threshold are only
+                // transcribed when --long-form is given.
+                let dur = vision::probe_duration(v).ok();
+                if dur
+                    .map(|d| d > LONG_FORM_THRESHOLD_SECS && !long_form)
+                    .unwrap_or(false)
+                {
+                    failed_steps.push(format!(
+                        "STT: video is {}s long (>{}s); re-run with --long-form to transcribe",
+                        dur.unwrap_or(0.0) as i64,
+                        LONG_FORM_THRESHOLD_SECS as i64
+                    ));
+                } else if !stt::whisper_cli_installed() {
                     failed_steps.push("STT: whisper-cli not installed; run `scry setup --stt`".to_string());
                 } else {
                     match stt::transcribe_video(v, stt_model, language) {
@@ -351,8 +396,9 @@ fn run_post_processing(
         }
     }
 
-    // VLM: describe the images and (if a video) its sampled frames.
-    if vision {
+    // VLM: describe the images and (if a video) its sampled frames — or the
+    // exact `--frames` timestamps when given.
+    if vision || frames_ts.is_some() {
         if !vision::vlm_cli_installed() {
             failed_steps.push("VLM: llama-mtmd-cli not installed; run `scry setup --vision`".to_string());
         } else {
@@ -367,7 +413,11 @@ fn run_post_processing(
                 }
             }
             if let Some(v) = &video {
-                match vision::describe_video(v, gpu) {
+                let described = match frames_ts {
+                    Some(ts) => vision::describe_video_at(v, ts, gpu),
+                    None => vision::describe_video(v, gpu),
+                };
+                match described {
                     Ok(text) if !text.is_empty() => visual_parts.push(text),
                     Ok(_) => {}
                     Err(e) => {
@@ -417,6 +467,13 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         Ok((post, downloaded, comments)) => {
             let video_likes = post.like_count.map(|l| l as f64);
             let downloads_dir = paths::downloads_dir(platform.as_str(), id);
+            let frames_ts = match parse_frames_arg(&common.frames) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::UsageError;
+                }
+            };
             let (transcript, visual, consensus, failed_steps) = run_post_processing(
                 &downloads_dir,
                 common.no_stt,
@@ -426,6 +483,8 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                 common.gpu,
                 &comments,
                 video_likes,
+                common.long_form,
+                frames_ts.as_deref(),
             );
             save_report(
                 platform.as_str(),
@@ -506,6 +565,13 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         Ok(Ok((video, downloaded, comments))) => {
             let video_likes = video.digg_count.map(|l| l as f64);
             let downloads_dir = paths::downloads_dir(platform.as_str(), id);
+            let frames_ts = match parse_frames_arg(&common.frames) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::UsageError;
+                }
+            };
             let (transcript, visual, consensus, failed_steps) = run_post_processing(
                 &downloads_dir,
                 common.no_stt,
@@ -515,6 +581,8 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                 common.gpu,
                 &comments,
                 video_likes,
+                common.long_form,
+                frames_ts.as_deref(),
             );
             save_report(
                 platform.as_str(),
@@ -574,6 +642,9 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         max_comments: common.max_comments,
         no_comments: common.no_comments,
         no_download: common.no_download,
+        // `--frames` re-runs the pipeline on the same video: reuse the
+        // download instead of re-fetching (a long video can be huge).
+        reuse_download: common.frames.is_some(),
     };
 
     let cookie_file = config::resolve_cookie_file(platform.as_str(), common.cookies.as_deref());
@@ -592,6 +663,13 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         Ok((video, downloaded, comments)) => {
             let video_likes = video.like_count.map(|l| l as f64);
             let downloads_dir = paths::downloads_dir(platform.as_str(), id);
+            let frames_ts = match parse_frames_arg(&common.frames) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::UsageError;
+                }
+            };
             let (transcript, visual, consensus, failed_steps) = run_post_processing(
                 &downloads_dir,
                 common.no_stt,
@@ -601,6 +679,8 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                 common.gpu,
                 &comments,
                 video_likes,
+                common.long_form,
+                frames_ts.as_deref(),
             );
             save_report(
                 platform.as_str(),
@@ -668,6 +748,34 @@ async fn handle_auto(url: &str, common: &CommonOpts) -> ExitCode {
         }
     };
     handle_pipeline(platform.as_str(), url, common).await
+}
+
+/// Install the scry skill into `~/.agents/skills/scry/SKILL.md` — the
+/// harness-neutral personal skill directory (Agent Skills standard) that AI
+/// agents load skills from. The SKILL.md is embedded at compile time so the
+/// command works from any CWD.
+fn handle_skill() -> ExitCode {
+    let skill_md = include_str!("../skill/SKILL.md");
+    let home = match std::env::var("HOME") {
+        Ok(h) => PathBuf::from(h),
+        Err(e) => {
+            eprintln!("error: cannot resolve $HOME: {e}");
+            return ExitCode::PipelineError;
+        }
+    };
+    let dest = home.join(".agents/skills/scry/SKILL.md");
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            eprintln!("error: cannot create {}: {e}", parent.display());
+            return ExitCode::PipelineError;
+        }
+    }
+    if let Err(e) = std::fs::write(&dest, skill_md) {
+        eprintln!("error: cannot write {}: {e}", dest.display());
+        return ExitCode::PipelineError;
+    }
+    println!("skill installed: {}", dest.display());
+    ExitCode::Ok
 }
 
 async fn handle_setup(stt: bool, vision: bool, all: bool) -> ExitCode {

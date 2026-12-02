@@ -232,6 +232,91 @@ pub fn describe_video(video_path: &Path, use_gpu: bool) -> Result<String> {
     Ok(texts.join("\n\n"))
 }
 
+/// Describe a video at specific timestamps (one frame each, `--frames` mode).
+///
+/// Each frame's description is prefixed with its clock time (`[@ HH:MM:SS]`)
+/// so the report can say which moment of the video it refers to. This is the
+/// targeted-analysis workflow: transcribe first, read the transcript, then
+/// inspect the moments that matter.
+pub fn describe_video_at(video_path: &Path, timestamps: &[f64], use_gpu: bool) -> Result<String> {
+    let outdir = video_path
+        .parent()
+        .map(|p| p.join("frames"))
+        .unwrap_or_else(|| PathBuf::from("frames"));
+    std::fs::create_dir_all(&outdir)?;
+
+    let mut parts: Vec<String> = Vec::new();
+    for (i, &t) in timestamps.iter().enumerate() {
+        let frame_path = outdir.join(format!("at_{i:02}.jpg"));
+        let out = Command::new("ffmpeg")
+            .arg("-y")
+            .arg("-ss")
+            .arg(t.to_string())
+            .arg("-i")
+            .arg(video_path.to_string_lossy().as_ref())
+            .arg("-frames:v")
+            .arg("1")
+            .arg("-q:v")
+            .arg("2")
+            .arg(frame_path.to_string_lossy().as_ref())
+            .output()
+            .with_context(|| "failed to run ffmpeg to extract a frame")?;
+        if !out.status.success() || !frame_path.exists() {
+            tracing::warn!("[vision] frame at {t}s could not be extracted");
+            continue;
+        }
+        tracing::info!("[vision] frame @ {} ...", fmt_clock(t));
+        let text = describe_image(&frame_path, use_gpu)?;
+        if !text.is_empty() {
+            parts.push(format!("[@ {}] {}", fmt_clock(t), text));
+        }
+    }
+    Ok(parts.join("\n\n"))
+}
+
+/// Format seconds as a `HH:MM:SS` clock label (for `--frames` output).
+fn fmt_clock(secs: f64) -> String {
+    let s = secs.max(0.0) as i64;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+/// Parse a comma-separated timestamp spec into seconds.
+///
+/// Each element accepts `HH:MM:SS`, `MM:SS`, or plain seconds (`"90"`,
+/// `"90.5"`). Example: `"00:01:30, 90, 5:00"`.
+pub fn parse_timestamps(spec: &str) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let secs = parse_one_timestamp(p).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid timestamp {p:?} (expected HH:MM:SS, MM:SS, or seconds)"
+            )
+        })?;
+        out.push(secs);
+    }
+    if out.is_empty() {
+        return Err(anyhow::anyhow!("no timestamps given in {spec:?}"));
+    }
+    Ok(out)
+}
+
+/// Parse a single timestamp (`HH:MM:SS`, `MM:SS`, or seconds).
+fn parse_one_timestamp(p: &str) -> Option<f64> {
+    if let Ok(s) = p.parse::<f64>() {
+        return Some(s);
+    }
+    let parts: Vec<f64> = p.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+    match parts.len() {
+        2 => Some(parts[0] * 60.0 + parts[1]),
+        3 => Some(parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]),
+        _ => None,
+    }
+}
+
 /// Extract `n` frames from a video using ffmpeg, distributed to avoid the
 /// 0%/100% ends. Returns the frame paths.
 pub fn extract_frames(video_path: &Path, outdir: &Path, n: usize) -> Result<Vec<PathBuf>> {
@@ -328,7 +413,7 @@ fn strip_thinking(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_thinking;
+    use super::{fmt_clock, parse_timestamps, strip_thinking};
 
     #[test]
     fn strips_empty_think_block() {
@@ -353,5 +438,37 @@ mod tests {
     #[test]
     fn passthrough() {
         assert_eq!(strip_thinking("  plain text \n"), "plain text");
+    }
+
+    #[test]
+    fn parses_plain_seconds() {
+        assert_eq!(parse_timestamps("90").unwrap(), vec![90.0]);
+        assert_eq!(parse_timestamps("90.5").unwrap(), vec![90.5]);
+    }
+
+    #[test]
+    fn parses_mixed_list() {
+        let v = parse_timestamps("00:01:30, 90, 5:00").unwrap();
+        assert_eq!(v, vec![90.0, 90.0, 300.0]);
+    }
+
+    #[test]
+    fn parses_mm_ss() {
+        assert_eq!(parse_timestamps("1:30").unwrap(), vec![90.0]);
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(parse_timestamps("abc").is_err());
+        assert!(parse_timestamps("1:2:3:4").is_err());
+        assert!(parse_timestamps("").is_err());
+        assert!(parse_timestamps(",,,").is_err());
+    }
+
+    #[test]
+    fn clock_labels() {
+        assert_eq!(fmt_clock(0.0), "00:00:00");
+        assert_eq!(fmt_clock(90.0), "00:01:30");
+        assert_eq!(fmt_clock(3671.0), "01:01:11");
     }
 }

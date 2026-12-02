@@ -51,6 +51,10 @@ pub struct YoutubeOpts {
     pub max_comments: usize,
     pub no_comments: bool,
     pub no_download: bool,
+    /// Reuse an existing download in the per-video dir instead of
+    /// re-downloading (used by `--frames`, which re-runs the pipeline on the
+    /// same video — re-fetching a long video would be wasteful).
+    pub reuse_download: bool,
 }
 
 /// Run the full YouTube video pipeline. Returns the video + media + comments.
@@ -82,8 +86,9 @@ pub async fn run(
         let out_dir = downloads_dir.to_path_buf();
         let video_id = video_id.to_string();
         let cookie_file = cookie_file.map(PathBuf::from);
+        let reuse = opts.reuse_download;
         match tokio::task::spawn_blocking(move || {
-            download_video(&url, &out_dir, &video_id, cookie_file.as_deref())
+            download_video(&url, &out_dir, &video_id, cookie_file.as_deref(), reuse)
         })
         .await
         .with_context(|| "failed to run yt-dlp download")?
@@ -131,7 +136,20 @@ fn download_video(
     downloads_dir: &Path,
     video_id: &str,
     cookie_file: Option<&Path>,
+    reuse: bool,
 ) -> Result<Option<(PathBuf, u64)>> {
+    // Reuse a previous download when allowed (the per-video dir lives in
+    // /tmp/scry, so a reused file is from this boot's run of the same video).
+    if reuse {
+        if let Some(found) = find_existing_video(downloads_dir, video_id) {
+            tracing::info!(
+                "[youtube] reusing existing download: {found:?} ({} bytes)",
+                found.1
+            );
+            return Ok(Some(found));
+        }
+    }
+
     // Remove any stale output for this video so we always download fresh.
     if let Ok(entries) = std::fs::read_dir(downloads_dir) {
         for entry in entries.flatten() {
@@ -165,7 +183,13 @@ fn download_video(
     }
 
     // Discover the actual file: `<video_id>.<ext>` in the per-video dir.
-    let mut found: Option<(PathBuf, u64)> = None;
+    Ok(find_existing_video(downloads_dir, video_id))
+}
+
+/// Find a previously downloaded file for `video_id` (`<video_id>.<ext>`,
+/// non-empty) in `downloads_dir`.
+fn find_existing_video(downloads_dir: &Path, video_id: &str) -> Option<(PathBuf, u64)> {
+    let mut found = None;
     if let Ok(entries) = std::fs::read_dir(downloads_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
@@ -183,7 +207,7 @@ fn download_video(
             }
         }
     }
-    Ok(found)
+    found
 }
 
 /// JS (as a string): extract compact video metadata + media URL from the page.
