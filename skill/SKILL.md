@@ -22,15 +22,28 @@ scry auto <url>                # detect the platform from the URL
 The last stdout line says where the report was saved:
 `Report saved to: /tmp/scry/output/<timestamp>-<platform>-<id>.md`.
 Read that file. Sections: caption/description, stats, Transcript (timestamped
-segments `[mm:ss.xxx --> mm:ss.xxx]`), Media files, Top comments, Consenso
-(like-based comment analysis), Step falliti (steps that failed, if any).
+segments `[mm:ss.xxx --> mm:ss.xxx]`), Media files, Top comments, Consensus
+(like-based comment analysis), Failed steps (if any).
 The `.json` next to it has the same data machine-readable (`stt.segments[]`
 carries the timestamps).
+
+## Reading images directly
+
+The downloaded media is plain files on disk (paths are listed in the report,
+under `/tmp/scry/downloads/<platform>-<id>/`). If you know you can read images
+directly and the user has not asked for scry's VLM — e.g. "use scry's built-in
+VLM", "analyze it with --frames", "run the local vision model", "use --gpu" —
+then just read the image files yourself instead of passing `-v` or `--frames`:
+it is faster and usually better than the small local model. This also applies
+to the frames a `--frames` run extracts
+(`/tmp/scry/downloads/youtube-<id>/frames/at_NN.jpg`). Use scry's VLM when the
+user explicitly asks for it, when you cannot read images yourself, or when the
+analysis has to end up inside the report.
 
 ## Long-form YouTube (videos >10 min)
 
 STT is skipped by default on long videos — transcribing 44 min of audio takes
-~15 min of CPU. The report notes it under "Step falliti". Workflow:
+~15 min of CPU. The report notes it under "Failed steps". Workflow:
 
 1. `scry youtube <url> --long-form` → full timestamped transcript (slow, expected).
 2. Read the transcript and pick the moments that matter.
@@ -60,7 +73,7 @@ with `--headful`, log in manually, then re-run with `--export-cookies` to save.
 ## Gotchas
 
 - Exit codes: 0 ok, 1 pipeline error, 2 usage/URL error, 3 missing dependency.
-- Music-only videos: the report says "Nessun speech rilevato nel video (VAD)" —
+- Music-only videos: the report says "No speech detected in the video (VAD)" —
   that is correct, not an error.
 - Photos and carousels have no transcript (STT is skipped automatically).
 - Reports are per-run under `/tmp/scry/output/`; downloads persist in
