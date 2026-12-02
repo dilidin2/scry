@@ -2,6 +2,10 @@
 name = "scry"
 version = "0.1.0"
 edition = "2024"
+description = "Turns TikTok, Instagram and YouTube links into LLM-readable reports: metadata, transcript, comments, consensus, optional VLM frames."
+license = "MIT"
+repository = "https://github.com/dilidin2/scry"
+keywords = ["scraping", "tiktok", "instagram", "youtube", "transcription"]
 
 [dependencies]
 anyhow = "1.0.105"
