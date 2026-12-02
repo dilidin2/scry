@@ -274,6 +274,92 @@ pub fn describe_video_at(video_path: &Path, timestamps: &[f64], use_gpu: bool) -
     Ok(parts.join("\n\n"))
 }
 
+/// Detect scene changes via ffmpeg's `scdet` filter.
+///
+/// Runs a full decode pass with the video downscaled to 640px (scene scores
+/// are resolution-independent, and the smaller frames decode faster). Each
+/// detected cut prints one line to stderr:
+/// `lavfi.scd.score: <f>, lavfi.scd.time: <f>`. Returns `(time, score)`
+/// pairs in detection order.
+pub fn detect_scenes(video_path: &Path, threshold: f64) -> Result<Vec<(f64, f64)>> {
+    let out = Command::new("ffmpeg")
+        .arg("-nostdin")
+        .arg("-i")
+        .arg(video_path.to_string_lossy().as_ref())
+        .arg("-vf")
+        .arg(format!("scale=640:-2,scdet=t={threshold}"))
+        .arg("-f")
+        .arg("null")
+        .arg("-")
+        .output()
+        .with_context(|| "failed to run ffmpeg for scene detection")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut scenes = Vec::new();
+    for line in stderr.lines() {
+        let score_key = "lavfi.scd.score: ";
+        let time_key = "lavfi.scd.time: ";
+        let Some(s) = line.find(score_key) else { continue };
+        let Some(t) = line.find(time_key) else { continue };
+        let score_str = line[s + score_key.len()..].split(',').next().unwrap_or("");
+        let time_str = line[t + time_key.len()..].trim();
+        match (score_str.parse::<f64>(), time_str.parse::<f64>()) {
+            (Ok(score), Ok(time)) => scenes.push((time, score)),
+            _ => {}
+        }
+    }
+    tracing::info!("[vision] scene detection: {} cuts (threshold {threshold})", scenes.len());
+    Ok(scenes)
+}
+
+/// Pick which detected scenes to analyze.
+///
+/// 1. Sort by time and dedup: cuts closer than `dedup_window` seconds keep
+///    only the higher-scoring one (a hard cut often triggers two frames in a
+///    row).
+/// 2. If the result exceeds `max_scenes`, apply the bucket strategy: split
+///    the timeline into `max_scenes` equal buckets and keep the
+///    highest-scoring cut of each bucket — this spreads the analysis across
+///    the whole video instead of clustering on the noisiest region.
+///
+/// Returns timestamps sorted by time.
+pub fn select_scenes(scenes: &[(f64, f64)], duration: f64, max_scenes: usize, dedup_window: f64) -> Vec<f64> {
+    let max_scenes = max_scenes.max(1);
+    let mut sorted: Vec<(f64, f64)> = scenes.to_vec();
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Dedup within the window, keeping the higher score.
+    let mut deduped: Vec<(f64, f64)> = Vec::new();
+    for (t, score) in sorted {
+        if let Some(last) = deduped.last_mut() {
+            if t - last.0 <= dedup_window && score > last.1 {
+                *last = (t, score);
+                continue;
+            }
+            if t - last.0 <= dedup_window {
+                continue;
+            }
+        }
+        deduped.push((t, score));
+    }
+
+    if deduped.len() <= max_scenes || duration <= 0.0 {
+        return deduped.into_iter().map(|(t, _)| t).collect();
+    }
+
+    // Bucket strategy: highest-scoring cut per equal time bucket.
+    let bucket_size = duration / max_scenes as f64;
+    let mut buckets: Vec<Option<(f64, f64)>> = vec![None; max_scenes];
+    for (t, score) in deduped {
+        let idx = ((t / bucket_size) as usize).min(max_scenes - 1);
+        match &mut buckets[idx] {
+            None => buckets[idx] = Some((t, score)),
+            Some(best) if score > best.1 => buckets[idx] = Some((t, score)),
+            _ => {}
+        }
+    }
+    buckets.into_iter().filter_map(|b| b.map(|(t, _)| t)).collect()
+}
+
 /// Format seconds as a `HH:MM:SS` clock label (for `--frames` output).
 fn fmt_clock(secs: f64) -> String {
     let s = secs.max(0.0) as i64;
@@ -413,7 +499,7 @@ fn strip_thinking(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_clock, parse_timestamps, strip_thinking};
+    use super::{fmt_clock, parse_timestamps, select_scenes, strip_thinking};
 
     #[test]
     fn strips_empty_think_block() {
@@ -470,5 +556,56 @@ mod tests {
         assert_eq!(fmt_clock(0.0), "00:00:00");
         assert_eq!(fmt_clock(90.0), "00:01:30");
         assert_eq!(fmt_clock(3671.0), "01:01:11");
+    }
+
+    #[test]
+    fn select_scenes_passthrough_under_cap() {
+        let scenes = vec![(10.0, 5.0), (50.0, 9.0)];
+        assert_eq!(select_scenes(&scenes, 100.0, 10, 1.0), vec![10.0, 50.0]);
+    }
+
+    #[test]
+    fn select_scenes_dedups_within_window() {
+        // Two cuts 0.3s apart: keep the higher-scoring one.
+        let scenes = vec![(10.0, 5.0), (10.3, 9.0), (50.0, 7.0)];
+        assert_eq!(select_scenes(&scenes, 100.0, 10, 1.0), vec![10.3, 50.0]);
+        // Lower score second: keep the first.
+        let scenes = vec![(10.0, 9.0), (10.3, 5.0)];
+        assert_eq!(select_scenes(&scenes, 100.0, 10, 1.0), vec![10.0]);
+    }
+
+    #[test]
+    fn select_scenes_buckets_spread_across_timeline() {
+        // 30 scenes clustered in the first half of a 300s video, cap 5:
+        // buckets are [0-60), [60-120), [120-180), [180-240), [240-300).
+        let mut scenes = Vec::new();
+        for i in 0..30 {
+            scenes.push((i as f64 * 2.0, i as f64)); // t=0..58s, score 0..29
+        }
+        let picked = select_scenes(&scenes, 300.0, 5, 1.0);
+        // All 30 fall in bucket 0, so only bucket 0 gets a pick.
+        assert_eq!(picked, vec![58.0]); // highest score in bucket 0
+    }
+
+    #[test]
+    fn select_scenes_bucket_picks_best_per_bucket() {
+        // One noisy region (t=10..20, high scores) + one quiet cut per
+        // region of a 100s video, cap 4 → buckets [0,25),[25,50),[50,75),[75,100).
+        let scenes = vec![
+            (10.0, 50.0), (12.0, 60.0), (15.0, 55.0), // bucket 0
+            (30.0, 8.0),                                // bucket 1
+            (60.0, 9.0),                                // bucket 2
+            (90.0, 7.0),                                // bucket 3
+        ];
+        assert_eq!(select_scenes(&scenes, 100.0, 4, 1.0), vec![12.0, 30.0, 60.0, 90.0]);
+    }
+
+    #[test]
+    fn select_scenes_empty_and_zero_duration() {
+        assert_eq!(select_scenes(&[], 100.0, 5, 1.0), Vec::<f64>::new());
+        // Zero duration: no bucketing, just the deduped list (window 0.5
+        // keeps both).
+        let scenes = vec![(0.0, 5.0), (1.0, 6.0)];
+        assert_eq!(select_scenes(&scenes, 0.0, 1, 0.5), vec![0.0, 1.0]);
     }
 }

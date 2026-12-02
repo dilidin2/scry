@@ -80,6 +80,9 @@ To (re)create them: run any pipeline with `--headful`, log in manually in the vi
 | `--tiktok-comments` | Scrape TikTok comments via the internal API (off by default) |
 | `--long-form` | Allow full STT on videos longer than 10 minutes |
 | `--frames <ts1,ts2,...>` | VLM at specific timestamps instead of 3-frame sampling |
+| `--scenes` | VLM at scene changes (ffmpeg `scdet`) instead of 3-frame sampling |
+| `--scene-threshold N` | `scdet` sensitivity for `--scenes` (default 10; higher = fewer, stronger cuts) |
+| `--max-scenes N` | Max scenes analyzed by `--scenes` (default 10) |
 | `--json` | JSON report on stdout (logs go to stderr) |
 
 ## Long-form YouTube
@@ -91,6 +94,30 @@ Videos over 10 minutes skip STT by default (transcribing 44 minutes of audio tak
 3. `scry youtube <url> --frames 00:01:30,5:00` → the VLM describes the frame at each timestamp, labeled `[@ HH:MM:SS]`. This reuses the existing download and skips STT, so it is fast. Run it again with other timestamps as needed.
 
 Timestamps accept `HH:MM:SS`, `MM:SS`, or plain seconds.
+
+### Scene-based analysis (`--scenes`)
+
+Instead of picking timestamps by hand, let scry find the visual cuts:
+
+```bash
+scry youtube <url> --scenes --max-scenes 10
+```
+
+How it works: a full ffmpeg decode pass runs the `scdet` filter, which scores
+every frame's difference from the previous one. Cuts above
+`--scene-threshold` (default 10) are candidates; cuts closer than 1 second are
+deduplicated (highest score wins); if there are more candidates than
+`--max-scenes`, the timeline is split into equal buckets and the
+highest-scoring cut of each bucket is kept, so the analysis is spread across
+the whole video. Each picked frame is described by the VLM and labeled
+`[@ HH:MM:SS]` in the report.
+
+Latency (measured on a Ryzen 7 7800X3D): the detection pass costs ~74 s for a
+44-minute AV1 1080p60 video (~35x realtime — decoding dominates, not the
+comparison), and sub-second for short clips. The real cost is the VLM
+inference per scene (~20 s each on CPU), which is why the cap exists.
+Scene detection finds hard cuts, not "interesting moments": fades and
+dissolves are often missed, and a montage-heavy intro produces many cuts.
 
 ## Reports
 

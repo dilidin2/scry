@@ -32,7 +32,8 @@ carries the timestamps).
 The downloaded media is plain files on disk (paths are listed in the report,
 under `/tmp/scry/downloads/<platform>-<id>/`). If you know you can read images
 directly and the user has not asked for scry's VLM — e.g. "use scry's built-in
-VLM", "analyze it with --frames", "run the local vision model", "use --gpu" —
+VLM", "analyze it with --frames", "use --scenes", "run the local vision
+model", "use --gpu" —
 then just read the image files yourself instead of passing `-v` or `--frames`:
 it is faster and usually better than the small local model. This also applies
 to the frames a `--frames` run extracts
@@ -50,6 +51,12 @@ STT is skipped by default on long videos — transcribing 44 min of audio takes
 3. `scry youtube <url> --frames 00:01:30,5:00` → the VLM describes the frame at
    each timestamp, labeled `[@ HH:MM:SS]`. This reuses the existing download
    and skips STT, so it is fast. Run it again with other timestamps as needed.
+4. Or let scry pick the moments: `scry youtube <url> --scenes` → scene
+   detection (ffmpeg `scdet`) finds the visual cuts and the VLM describes up
+   to `--max-scenes` (default 10) of them, spread across the timeline
+   (highest-scoring cut per time bucket). Scene detection itself is cheap
+   (~1.5 min for a 44-min AV1 video); the cost is the VLM inference per scene
+   (~20 s each on CPU).
 
 Timestamps accept `HH:MM:SS`, `MM:SS`, or plain seconds.
 
@@ -58,6 +65,11 @@ Timestamps accept `HH:MM:SS`, `MM:SS`, or plain seconds.
 - `--json` — JSON report on stdout (logs go to stderr).
 - `-v/--vision` — VLM analysis of frames/images (local Qwen3.5).
 - `--gpu` — run the VLM on the GPU instead of CPU.
+- `--scenes` — VLM at scene changes instead of 3-frame sampling (implies `-v`,
+  skips STT, reuses the download on YouTube).
+- `--scene-threshold N` — scdet sensitivity for `--scenes` (default 10; higher
+  = fewer, stronger cuts).
+- `--max-scenes N` — cap on scenes analyzed by `--scenes` (default 10).
 - `--max-comments N` (default 30), `--no-comments`.
 - `--no-stt`, `--stt-model tiny|base|small|medium|large-v3`, `--language <code>`.
 - `--cookies <file>` (Netscape), `--headful` (visible browser), `--export-cookies <file>`.

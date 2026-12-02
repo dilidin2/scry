@@ -74,6 +74,20 @@ struct CommonOpts {
     /// inspect the moments that matter.
     #[arg(long)]
     frames: Option<String>,
+    /// VLM: analyze the video at scene changes (ffmpeg `scdet`) instead of
+    /// the default 3-frame sampling. Cuts closer than 1s are deduplicated,
+    /// and when there are more than `--max-scenes` the highest-scoring cut
+    /// of each equal time bucket is kept (spread across the timeline).
+    /// Implies `-v` and skips STT.
+    #[arg(long)]
+    scenes: bool,
+    /// `scdet` scene-change threshold for `--scenes` (default 10; higher =
+    /// fewer, stronger cuts).
+    #[arg(long, default_value_t = 10.0)]
+    scene_threshold: f64,
+    /// Max scenes to analyze with `--scenes` (default 10).
+    #[arg(long, default_value_t = 10)]
+    max_scenes: usize,
     /// Export the session cookies to a Netscape file after the run.
     #[arg(long)]
     export_cookies: Option<String>,
@@ -336,6 +350,12 @@ fn parse_frames_arg(spec: &Option<String>) -> Result<Option<Vec<f64>>, String> {
     }
 }
 
+/// Options for `--scenes` mode (ffmpeg `scdet` scene detection).
+struct SceneOpts {
+    threshold: f64,
+    max_scenes: usize,
+}
+
 /// Run the post-processing steps (STT, VLM, consensus) on the downloaded media.
 ///
 /// Returns `(transcript, visual, consensus, failed_steps)`. Each failed step is
@@ -351,6 +371,7 @@ fn run_post_processing(
     video_likes: Option<f64>,
     long_form: bool,
     frames_ts: Option<&[f64]>,
+    scenes: Option<&SceneOpts>,
 ) -> (Option<stt::Transcript>, Option<String>, Option<Consensus>, Vec<String>) {
     // SCRY_VLM_GPU=1 enables the GPU like --gpu (spec §"Env vars").
     let gpu = gpu || std::env::var("SCRY_VLM_GPU").as_deref() == Ok("1");
@@ -362,10 +383,10 @@ fn run_post_processing(
     let mut visual_parts: Vec<String> = Vec::new();
 
     // STT: transcribe the video (if present and not skipped).
-    // `--frames` mode skips STT entirely: the caller already has the
-    // transcript, and re-running it on a long video would waste the very
-    // time this mode exists to save.
-    if !no_stt && frames_ts.is_none() {
+    // `--frames`/`--scenes` modes skip STT entirely: the caller already has
+    // the transcript, and re-running it on a long video would waste the very
+    // time these modes exist to save.
+    if !no_stt && frames_ts.is_none() && scenes.is_none() {
         match &video {
             Some(v) => {
                 // Long-form gate: videos over the threshold are only
@@ -397,8 +418,8 @@ fn run_post_processing(
     }
 
     // VLM: describe the images and (if a video) its sampled frames — or the
-    // exact `--frames` timestamps when given.
-    if vision || frames_ts.is_some() {
+    // exact `--frames` timestamps / `--scenes` scene-change frames when given.
+    if vision || frames_ts.is_some() || scenes.is_some() {
         if !vision::vlm_cli_installed() {
             failed_steps.push("VLM: llama-mtmd-cli not installed; run `scry setup --vision`".to_string());
         } else {
@@ -413,9 +434,29 @@ fn run_post_processing(
                 }
             }
             if let Some(v) = &video {
-                let described = match frames_ts {
-                    Some(ts) => vision::describe_video_at(v, ts, gpu),
-                    None => vision::describe_video(v, gpu),
+                // Priority: explicit --frames > --scenes > default sampling.
+                let described = if let Some(ts) = frames_ts {
+                    vision::describe_video_at(v, ts, gpu)
+                } else if let Some(sopts) = scenes {
+                    match vision::detect_scenes(v, sopts.threshold) {
+                        Ok(detected) => {
+                            let dur = vision::probe_duration(v).unwrap_or(0.0);
+                            let ts = vision::select_scenes(&detected, dur, sopts.max_scenes, 1.0);
+                            if ts.is_empty() {
+                                tracing::info!("[vision] no scene changes detected");
+                                Ok(String::new())
+                            } else {
+                                vision::describe_video_at(v, &ts, gpu)
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("[vision] scene detection failed: {e}");
+                            failed_steps.push(format!("Scenes: {e}"));
+                            Ok(String::new())
+                        }
+                    }
+                } else {
+                    vision::describe_video(v, gpu)
                 };
                 match described {
                     Ok(text) if !text.is_empty() => visual_parts.push(text),
@@ -474,6 +515,10 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                     return ExitCode::UsageError;
                 }
             };
+            let scenes_opts = common.scenes.then(|| SceneOpts {
+                threshold: common.scene_threshold,
+                max_scenes: common.max_scenes,
+            });
             let (transcript, visual, consensus, failed_steps) = run_post_processing(
                 &downloads_dir,
                 common.no_stt,
@@ -485,6 +530,7 @@ async fn run_instagram(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                 video_likes,
                 common.long_form,
                 frames_ts.as_deref(),
+                scenes_opts.as_ref(),
             );
             save_report(
                 platform.as_str(),
@@ -572,6 +618,10 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                     return ExitCode::UsageError;
                 }
             };
+            let scenes_opts = common.scenes.then(|| SceneOpts {
+                threshold: common.scene_threshold,
+                max_scenes: common.max_scenes,
+            });
             let (transcript, visual, consensus, failed_steps) = run_post_processing(
                 &downloads_dir,
                 common.no_stt,
@@ -583,6 +633,7 @@ async fn run_tiktok(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                 video_likes,
                 common.long_form,
                 frames_ts.as_deref(),
+                scenes_opts.as_ref(),
             );
             save_report(
                 platform.as_str(),
@@ -642,9 +693,9 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
         max_comments: common.max_comments,
         no_comments: common.no_comments,
         no_download: common.no_download,
-        // `--frames` re-runs the pipeline on the same video: reuse the
-        // download instead of re-fetching (a long video can be huge).
-        reuse_download: common.frames.is_some(),
+        // `--frames`/`--scenes` re-run the pipeline on the same video: reuse
+        // the download instead of re-fetching (a long video can be huge).
+        reuse_download: common.frames.is_some() || common.scenes,
     };
 
     let cookie_file = config::resolve_cookie_file(platform.as_str(), common.cookies.as_deref());
@@ -670,6 +721,10 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                     return ExitCode::UsageError;
                 }
             };
+            let scenes_opts = common.scenes.then(|| SceneOpts {
+                threshold: common.scene_threshold,
+                max_scenes: common.max_scenes,
+            });
             let (transcript, visual, consensus, failed_steps) = run_post_processing(
                 &downloads_dir,
                 common.no_stt,
@@ -681,6 +736,7 @@ async fn run_youtube(url: &str, id: &str, common: &CommonOpts) -> ExitCode {
                 video_likes,
                 common.long_form,
                 frames_ts.as_deref(),
+                scenes_opts.as_ref(),
             );
             save_report(
                 platform.as_str(),
