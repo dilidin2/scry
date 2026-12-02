@@ -56,8 +56,8 @@ impl Report {
         md.push_str(&self.id);
         md.push('\n');
         md.push_str(&format!("- URL: {}\n", self.url));
-        md.push_str(&format!("- Piattaforma: {}\n", self.platform));
-        md.push_str(&format!("- Generato: {}\n", self.generated_at));
+        md.push_str(&format!("- Platform: {}\n", self.platform));
+        md.push_str(&format!("- Generated: {}\n", self.generated_at));
         md.push_str(&format!("- Stats: {}\n\n", describe_stats(&self.stats)));
 
         md.push_str("## Caption\n\n");
@@ -75,16 +75,16 @@ impl Report {
             if t.trim().is_empty() {
                 // VAD found no speech (e.g. a music video): say so explicitly
                 // instead of rendering an empty section with "n/d" metadata.
-                md.push_str("Nessun speech rilevato nel video (VAD).\n\n");
+                md.push_str("No speech detected in the video (VAD).\n\n");
             } else {
                 let segments = self.stt.as_ref().map(|i| &i.segments);
                 if let Some(info) = &self.stt {
-                    let lang = info.language.as_deref().unwrap_or("n/d");
+                    let lang = info.language.as_deref().unwrap_or("n/a");
                     let rt = info
                         .realtime_factor
                         .map(|f| format!("{f:.2}x"))
-                        .unwrap_or_else(|| "n/d".to_string());
-                    md.push_str(&format!("Lingua: {lang} | Fattore realtime: {rt}\n\n"));
+                        .unwrap_or_else(|| "n/a".to_string());
+                    md.push_str(&format!("Language: {lang} | Realtime factor: {rt}\n\n"));
                 }
                 // Spec: "testo con timestamp per segmento" — render the
                 // timestamped segments when available, else the plain text.
@@ -116,7 +116,7 @@ impl Report {
 
         md.push_str("## Media files\n\n");
         if self.media_files.is_empty() {
-            md.push_str("(nessuna media scaricata)\n\n");
+            md.push_str("(no media downloaded)\n\n");
         } else {
             for f in &self.media_files {
                 md.push_str(&format!("- {}\n", f));
@@ -124,17 +124,17 @@ impl Report {
             md.push('\n');
         }
 
-        md.push_str("## Top commenti\n\n");
+        md.push_str("## Top comments\n\n");
         let top = self.comments.iter().take(15).enumerate();
         if self.comments.is_empty() {
-            md.push_str("(nessun commento)\n\n");
+            md.push_str("(no comments)\n\n");
         } else {
             for (i, c) in top {
                 let likes = match &c.likes {
                     Some(l) => format!(" ({} like)", pretty_num(*l)),
                     None => String::new(),
                 };
-                let reply = if c.is_reply { " (risposta)" } else { "" };
+                let reply = if c.is_reply { " (reply)" } else { "" };
                 md.push_str(&format!(
                     "{}. @{}{} {}{}\n",
                     i + 1, c.username, reply, c.text, likes
@@ -148,7 +148,7 @@ impl Report {
         }
 
         if !self.failed_steps.is_empty() {
-            md.push_str("## Step falliti\n\n");
+            md.push_str("## Failed steps\n\n");
             for f in &self.failed_steps {
                 md.push_str(&format!("- {}\n", f));
             }
@@ -239,14 +239,14 @@ fn pretty_num(n: f64) -> String {
 /// Render the consensus section as markdown.
 fn consensus_to_markdown(c: &Consensus) -> String {
     let mut md = String::new();
-    md.push_str("## Consenso\n\n");
+    md.push_str("## Consensus\n\n");
 
     let video_likes = match &c.video_likes {
-        Some(v) => format!(" (like video: {})", pretty_num(*v)),
+        Some(v) => format!(" (video likes: {})", pretty_num(*v)),
         None => String::new(),
     };
     md.push_str(&format!(
-        "Analisi di {} commenti{}.\n\n",
+        "Analysis of {} comments{}.\n\n",
         c.total_analyzed, video_likes
     ));
 
@@ -262,13 +262,13 @@ fn consensus_to_markdown(c: &Consensus) -> String {
     }
     md.push('\n');
     md.push_str(&format!(
-        "Distribuzione: {} high, {} medium, {} low\n\n",
+        "Distribution: {} high, {} medium, {} low\n\n",
         c.high, c.medium, c.low
     ));
     md.push_str(
-        "Nota: l'affidabilità è un'euristica basata sui like — chi è d'accordo dà il like, quindi un \
-         commento che raccoglie una quota significativa dei like del video è validato dalla community. \
-         Lo stance (acordo/disaccordo) lo decide chi legge il commento stesso.\n\n",
+        "Note: reliability is a like-based heuristic — people who agree upvote, so a comment \
+         holding a significant share of the video's likes is community-validated. The stance \
+         (agree/disagree) is decided by whoever reads the comment.\n\n",
     );
     md
 }
@@ -309,12 +309,12 @@ mod tests {
         });
         let md = r.to_markdown();
         assert!(
-            md.contains("Nessun speech rilevato nel video (VAD)."),
+            md.contains("No speech detected in the video (VAD)."),
             "missing no-speech note: {md}"
         );
         assert!(
-            !md.contains("Lingua: n/d"),
-            "empty transcript must not render n/d metadata: {md}"
+            !md.contains("Language: n/a"),
+            "empty transcript must not render n/a metadata: {md}"
         );
     }
 
@@ -336,7 +336,7 @@ mod tests {
             md.contains("[00:00.130 --> 00:04.270] hello world"),
             "missing timestamped segment: {md}"
         );
-        assert!(md.contains("Lingua: en | Fattore realtime: 0.50x"), "{md}");
+        assert!(md.contains("Language: en | Realtime factor: 0.50x"), "{md}");
     }
 
     #[test]

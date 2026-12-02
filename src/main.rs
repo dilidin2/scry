@@ -137,7 +137,7 @@ enum Command {
 #[command(
     name = "scry",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Trasforma link TikTok/Instagram/YouTube in un report leggibile da un LLM",
+    about = "Turn TikTok/Instagram/YouTube links into an LLM-readable report",
     disable_help_subcommand = true
 )]
 struct Cli {

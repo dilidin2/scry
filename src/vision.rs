@@ -39,7 +39,7 @@ pub const VLM_MODEL_SIZE: u64 = 811_843_840;
 pub const VLM_MMPROJ_SIZE: u64 = 204_987_232;
 
 /// System prompt (spec §"Vision").
-const SYSTEM_PROMPT: &str = "Describe this image, then transcribe all readable text in it verbatim. No markdown. No preamble. No translation of the text. No guesswork.";
+const SYSTEM_PROMPT: &str = "Describe this image in English, then transcribe all readable text in it verbatim. No markdown. No preamble. No translation of the text. No guesswork.";
 /// Max tokens to generate per image.
 const MAX_TOKENS: u32 = 512;
 /// Number of frames to sample from a video.
